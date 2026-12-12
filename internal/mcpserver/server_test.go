@@ -829,3 +829,371 @@ func TestBroker_NewRejectsNilOpClient(t *testing.T) {
 		t.Fatalf("expected error for nil OpClient")
 	}
 }
+
+func localDirToFileURI(dir string) string {
+	slashed := filepath.ToSlash(dir)
+	if !strings.HasPrefix(slashed, "/") {
+		slashed = "/" + slashed
+	}
+	return "file://" + (&url.URL{Path: slashed}).EscapedPath()
+}
+
+func TestBroker_WorkspaceIsolationAcrossAll7Tools(t *testing.T) {
+	const secretA = "sk-workspace-A-SECRET-11111"
+	const secretB = "sk-workspace-B-SECRET-22222"
+
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprintf(w, "ok auth=%s", r.Header.Get("Authorization"))
+	}))
+	defer tlsSrv.Close()
+	srvURL, err := url.Parse(tlsSrv.URL)
+	if err != nil {
+		t.Fatalf("parse TLS server URL: %v", err)
+	}
+	port := srvURL.Port()
+
+	base := t.TempDir()
+	repoA := filepath.Join(base, "repo-a")
+	repoASub := filepath.Join(repoA, "sub", "pkg")
+	repoAEvil := filepath.Join(base, "repo-a-evil")
+	repoB := filepath.Join(base, "repo-b")
+	repoC := filepath.Join(base, "repo-c")
+	for _, d := range []string{repoA, repoASub, repoAEvil, repoB, repoC} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	manifestA := `{"environment":"env-a","secrets":{"KEY_A":{"ref":"op://v-a/item-a/credential","allowedHosts":["api.a.example.com"]}}}`
+	if err := os.WriteFile(filepath.Join(repoA, "agy-1pass.json"), []byte(manifestA), 0o644); err != nil {
+		t.Fatalf("write manifestA: %v", err)
+	}
+	manifestB := `{"environment":"env-b","secrets":{"KEY_B":{"ref":"op://v-b/item-b/credential","allowedHosts":["api.b.example.com"]}}}`
+	if err := os.WriteFile(filepath.Join(repoB, "agy-1pass.json"), []byte(manifestB), 0o644); err != nil {
+		t.Fatalf("write manifestB: %v", err)
+	}
+
+	normA, err := policy.NormalizeWorkspacePath(repoA)
+	if err != nil {
+		t.Fatalf("NormalizeWorkspacePath(repoA): %v", err)
+	}
+	normB, err := policy.NormalizeWorkspacePath(repoB)
+	if err != nil {
+		t.Fatalf("NormalizeWorkspacePath(repoB): %v", err)
+	}
+
+	policyPath := filepath.Join(base, "policy.json")
+	pol := &policy.Policy{
+		DefaultAccount:      "ACCT_WS_TEST",
+		AllowedVaults:       []string{},
+		AllowedEnvironments: []string{},
+		AllowedHosts:        map[string][]string{},
+		Workspaces: map[string]policy.WorkspacePolicy{
+			normA: {
+				AllowedVaults:       []string{"VaultA"},
+				AllowedEnvironments: []string{"env-a"},
+				AllowedHosts:        map[string][]string{"KEY_A": {"api.a.example.com"}},
+			},
+			normB: {
+				AllowedVaults:       []string{"VaultB"},
+				AllowedEnvironments: []string{"env-b"},
+				AllowedHosts:        map[string][]string{"KEY_B": {"api.b.example.com"}},
+			},
+		},
+	}
+	if err := policy.SavePolicy(policyPath, pol); err != nil {
+		t.Fatalf("SavePolicy: %v", err)
+	}
+
+	mock := &mockOpClient{
+		vaults: []opclient.VaultMetadata{
+			{ID: "v-a", Title: "VaultA"},
+			{ID: "v-b", Title: "VaultB"},
+		},
+		itemsByVault: map[string][]opclient.ItemMetadata{
+			"v-a": {
+				{ID: "item-a", VaultID: "v-a", Title: "Service A Key", Category: "ApiCredentials", Websites: []string{"https://api.a.example.com"}, OpRefPrefix: "op://v-a/item-a"},
+				{ID: "login-a", VaultID: "v-a", Title: "Portal A Login", Category: "Login", Websites: []string{"https://portal.example.com/a"}, OpRefPrefix: "op://v-a/login-a"},
+			},
+			"v-b": {
+				{ID: "item-b", VaultID: "v-b", Title: "Service B Key", Category: "ApiCredentials", Websites: []string{"https://api.b.example.com"}, OpRefPrefix: "op://v-b/item-b"},
+				{ID: "login-b", VaultID: "v-b", Title: "Portal B Login", Category: "Login", Websites: []string{"https://portal.example.com/b"}, OpRefPrefix: "op://v-b/login-b"},
+			},
+		},
+		environments: []opclient.EnvironmentMetadata{
+			{ID: "env-a-id", Name: "env-a"},
+			{ID: "env-b-id", Name: "env-b"},
+		},
+		envSecretNames: map[string][]opclient.EnvironmentSecretMetadata{
+			"env-a":    {{Name: "A_VAR", Concealed: true}},
+			"env-a-id": {{Name: "A_VAR", Concealed: true}},
+			"env-b":    {{Name: "B_VAR", Concealed: true}},
+			"env-b-id": {{Name: "B_VAR", Concealed: true}},
+		},
+		resolvedSecrets: map[string]string{
+			"op://v-a/item-a/credential": secretA,
+			"op://v-b/item-b/credential": secretB,
+		},
+		resolvedEnvs: map[string]map[string]string{
+			"env-a":    {"A_VAR": secretA},
+			"env-a-id": {"A_VAR": secretA},
+			"env-b":    {"B_VAR": secretB},
+			"env-b-id": {"B_VAR": secretB},
+		},
+	}
+
+	tlsCfg := tlsSrv.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	tlsCfg.InsecureSkipVerify = true
+	httpClient := httpproxy.NewClient(
+		httpproxy.WithAllowPrivateForTesting(),
+		httpproxy.WithTLSConfigForTesting(tlsCfg),
+		httpproxy.WithResolverForTesting(func(_ context.Context, _, _ string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+		}),
+	)
+
+	cs := newTestSession(t, Config{
+		PolicyPath: policyPath,
+		OpClient:   mock,
+		HTTPClient: httpClient,
+		RunnerFunc: func(_ context.Context, req runner.RunRequest) (*runner.RunResult, error) {
+			return &runner.RunResult{ExitCode: 0, Stdout: fmt.Sprintf("RAN keys=%d", len(req.Env))}, nil
+		},
+	})
+
+	// 1. list_environments: repoA & repoA/sub see env-a only; repoB sees env-b only; repoAEvil & repoC see none.
+	res, envOut := callToolJSON[ListEnvironmentsOutput](t, cs, "list_environments", map[string]any{"project_dir": repoA})
+	if res.IsError || len(envOut.Environments) != 1 || envOut.Environments[0].Name != "env-a" {
+		t.Fatalf("repoA list_environments failed: isError=%v out=%+v", res.IsError, envOut)
+	}
+	res, envOut = callToolJSON[ListEnvironmentsOutput](t, cs, "list_environments", map[string]any{"project_dir": repoASub})
+	if res.IsError || len(envOut.Environments) != 1 || envOut.Environments[0].Name != "env-a" {
+		t.Fatalf("repoASub list_environments should inherit repoA: isError=%v out=%+v", res.IsError, envOut)
+	}
+	res, envOut = callToolJSON[ListEnvironmentsOutput](t, cs, "list_environments", map[string]any{"project_dir": repoAEvil})
+	if res.IsError || len(envOut.Environments) != 0 {
+		t.Fatalf("repoAEvil must NOT inherit repoA: out=%+v", envOut)
+	}
+	res, envOut = callToolJSON[ListEnvironmentsOutput](t, cs, "list_environments", map[string]any{"project_dir": repoC})
+	if res.IsError || len(envOut.Environments) != 0 {
+		t.Fatalf("untrusted repoC must see 0 environments: out=%+v", envOut)
+	}
+
+	// 2. list_environment_secrets: repoA allows env-a, denies env-b.
+	res, secOut := callToolJSON[ListEnvironmentSecretsOutput](t, cs, "list_environment_secrets", map[string]any{"environment": "env-a", "project_dir": repoA})
+	if res.IsError || len(secOut.Secrets) != 1 || secOut.Secrets[0].Name != "A_VAR" {
+		t.Fatalf("repoA list_environment_secrets(env-a) failed: isError=%v out=%+v", res.IsError, secOut)
+	}
+	res, _ = callToolJSON[ListEnvironmentSecretsOutput](t, cs, "list_environment_secrets", map[string]any{"environment": "env-b", "project_dir": repoA})
+	if !res.IsError {
+		t.Fatalf("repoA must be denied env-b")
+	}
+
+	// 3. search_secrets: repoA sees VaultA only; repoB sees VaultB only; repoC sees none.
+	res, searchOut := callToolJSON[SearchSecretsOutput](t, cs, "search_secrets", map[string]any{"project_dir": repoA})
+	if res.IsError || len(searchOut.Items) != 2 || searchOut.Items[0].VaultTitle != "VaultA" {
+		t.Fatalf("repoA search_secrets failed: isError=%v out=%+v", res.IsError, searchOut)
+	}
+	res, searchOut = callToolJSON[SearchSecretsOutput](t, cs, "search_secrets", map[string]any{"project_dir": repoB})
+	if res.IsError || len(searchOut.Items) != 2 || searchOut.Items[0].VaultTitle != "VaultB" {
+		t.Fatalf("repoB search_secrets failed: isError=%v out=%+v", res.IsError, searchOut)
+	}
+	res, searchOut = callToolJSON[SearchSecretsOutput](t, cs, "search_secrets", map[string]any{"project_dir": repoC})
+	if res.IsError || len(searchOut.Items) != 0 {
+		t.Fatalf("repoC search_secrets must return 0 items: out=%+v", searchOut)
+	}
+
+	// 4. find_login_hint: repoA sees Portal A Login only; repoB sees Portal B Login only.
+	res, hintOut := callToolJSON[FindLoginHintOutput](t, cs, "find_login_hint", map[string]any{"domain": "portal.example.com", "project_dir": repoA})
+	if res.IsError || len(hintOut.Hints) != 1 || hintOut.Hints[0].ItemTitle != "Portal A Login" {
+		t.Fatalf("repoA find_login_hint failed: isError=%v out=%+v", res.IsError, hintOut)
+	}
+	res, hintOut = callToolJSON[FindLoginHintOutput](t, cs, "find_login_hint", map[string]any{"domain": "portal.example.com", "project_dir": repoB})
+	if res.IsError || len(hintOut.Hints) != 1 || hintOut.Hints[0].ItemTitle != "Portal B Login" {
+		t.Fatalf("repoB find_login_hint failed: isError=%v out=%+v", res.IsError, hintOut)
+	}
+
+	// 5. inspect_manifest reports matched_workspace and effective allowlists.
+	res, inspA := callToolJSON[InspectManifestOutput](t, cs, "inspect_manifest", map[string]any{"project_dir": repoA})
+	if res.IsError || inspA.MatchedWorkspace != normA || !inspA.EnvironmentAllowed || len(inspA.EffectiveAllowedVaults) != 1 || inspA.EffectiveAllowedVaults[0] != "VaultA" {
+		t.Fatalf("repoA inspect_manifest unexpected: isError=%v out=%+v", res.IsError, inspA)
+	}
+	res, inspC := callToolJSON[InspectManifestOutput](t, cs, "inspect_manifest", map[string]any{"project_dir": repoC})
+	if res.IsError || inspC.MatchedWorkspace != "" || len(inspC.EffectiveAllowedVaults) != 0 {
+		t.Fatalf("repoC inspect_manifest unexpected: isError=%v out=%+v", res.IsError, inspC)
+	}
+
+	// 6. authenticated_http: repoA succeeds on KEY_A->api.a.example.com; denied on KEY_B and from repoAEvil.
+	res, httpOut := callToolJSON[AuthenticatedHTTPOutput](t, cs, "authenticated_http", map[string]any{
+		"method":      "GET",
+		"url":         fmt.Sprintf("https://api.a.example.com:%s/ping", port),
+		"headers":     map[string]string{"Authorization": "Bearer {{KEY_A}}"},
+		"project_dir": repoA,
+	})
+	if res.IsError || httpOut.StatusCode != http.StatusOK || strings.Contains(httpOut.Body, secretA) {
+		t.Fatalf("repoA authenticated_http failed or leaked: isError=%v out=%+v text=%q", res.IsError, httpOut, toolResultText(res))
+	}
+	res, _ = callToolJSON[AuthenticatedHTTPOutput](t, cs, "authenticated_http", map[string]any{
+		"method":      "GET",
+		"url":         fmt.Sprintf("https://api.a.example.com:%s/ping", port),
+		"headers":     map[string]string{"Authorization": "Bearer {{op://v-a/item-a/credential}}"},
+		"project_dir": repoAEvil,
+	})
+	if !res.IsError {
+		t.Fatalf("repoAEvil must be denied authenticated_http for VaultA")
+	}
+
+	// 7. run_with_secrets: repoA allows env-a, denies env-b; repoC denied env-a.
+	res, runOut := callToolJSON[RunWithSecretsOutput](t, cs, "run_with_secrets", map[string]any{
+		"command":     []string{"go", "version"},
+		"environment": "env-a",
+		"project_dir": repoA,
+	})
+	if res.IsError || runOut.ExitCode != 0 {
+		t.Fatalf("repoA run_with_secrets(env-a) failed: isError=%v text=%q", res.IsError, toolResultText(res))
+	}
+	res, _ = callToolJSON[RunWithSecretsOutput](t, cs, "run_with_secrets", map[string]any{
+		"command":     []string{"go", "version"},
+		"environment": "env-b",
+		"project_dir": repoA,
+	})
+	if !res.IsError {
+		t.Fatalf("repoA must be denied run_with_secrets(env-b)")
+	}
+	res, _ = callToolJSON[RunWithSecretsOutput](t, cs, "run_with_secrets", map[string]any{
+		"command":     []string{"go", "version"},
+		"environment": "env-a",
+		"project_dir": repoC,
+	})
+	if !res.IsError {
+		t.Fatalf("untrusted repoC must be denied run_with_secrets(env-a)")
+	}
+}
+
+func TestBroker_MCPRootsAntiSpoofing(t *testing.T) {
+	base := t.TempDir()
+	repoA := filepath.Join(base, "repo-a")
+	repoB := filepath.Join(base, "repo-b")
+	repoBSub := filepath.Join(repoB, "pkg")
+	for _, d := range []string{repoA, repoB, repoBSub} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	normA, _ := policy.NormalizeWorkspacePath(repoA)
+	normB, _ := policy.NormalizeWorkspacePath(repoB)
+	policyPath := filepath.Join(base, "policy.json")
+	pol := &policy.Policy{
+		AllowedVaults:       []string{},
+		AllowedEnvironments: []string{},
+		AllowedHosts:        map[string][]string{},
+		Workspaces: map[string]policy.WorkspacePolicy{
+			normA: {AllowedEnvironments: []string{"env-a"}},
+			normB: {AllowedEnvironments: []string{"env-b"}},
+		},
+	}
+	if err := policy.SavePolicy(policyPath, pol); err != nil {
+		t.Fatalf("SavePolicy: %v", err)
+	}
+
+	mock := &mockOpClient{
+		environments: []opclient.EnvironmentMetadata{
+			{ID: "env-a-id", Name: "env-a"},
+			{ID: "env-b-id", Name: "env-b"},
+		},
+		resolvedEnvs: map[string]map[string]string{
+			"env-a": {"A": "secret-a"},
+			"env-b": {"B": "secret-b"},
+		},
+	}
+
+	broker, err := New(Config{
+		PolicyPath: policyPath,
+		OpClient:   mock,
+		RunnerFunc: func(_ context.Context, _ runner.RunRequest) (*runner.RunResult, error) {
+			return &runner.RunResult{ExitCode: 0}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	ctx := context.Background()
+	st, ct := mcp.NewInMemoryTransports()
+	ss, err := broker.MCPServer().Connect(ctx, st, nil)
+	if err != nil {
+		t.Fatalf("server connect: %v", err)
+	}
+	defer func() { _ = ss.Close() }()
+
+	// Client advertises MCP roots scoped strictly to repoB (negotiating 2025-11-25 where
+	// server-initiated roots/list is enabled).
+	client := mcp.NewClient(&mcp.Implementation{Name: "roots-host", Version: "1.0"}, &mcp.ClientOptions{
+		Capabilities: &mcp.ClientCapabilities{
+			RootsV2: &mcp.RootCapabilities{},
+		},
+	})
+	client.AddRoots(&mcp.Root{Name: "repo-b", URI: localDirToFileURI(repoB)})
+
+	cs, err := client.Connect(ctx, ct, &mcp.ClientSessionOptions{ProtocolVersion: "2025-11-25"})
+	if err != nil {
+		t.Fatalf("client connect: %v", err)
+	}
+	defer func() { _ = cs.Close() }()
+
+	// 1. Spoofing project_dir=repoA from a repoB session MUST be rejected!
+	res, _ := callToolJSON[ListEnvironmentsOutput](t, cs, "list_environments", map[string]any{
+		"project_dir": repoA,
+	})
+	if !res.IsError || !strings.Contains(toolResultText(res), "outside the MCP host's workspace roots") {
+		t.Fatalf("expected cross-workspace spoof rejection, got isError=%v text=%q", res.IsError, toolResultText(res))
+	}
+
+	// 2. Spoofing run_with_secrets dir=repoA MUST ALSO be rejected!
+	res, _ = callToolJSON[RunWithSecretsOutput](t, cs, "run_with_secrets", map[string]any{
+		"command":     []string{"go", "version"},
+		"environment": "env-a",
+		"dir":         repoA,
+	})
+	if !res.IsError || !strings.Contains(toolResultText(res), "outside the MCP host's workspace roots") {
+		t.Fatalf("expected dir spoof rejection on run_with_secrets, got isError=%v text=%q", res.IsError, toolResultText(res))
+	}
+
+	// 3. Passing repoB subdir succeeds and receives repoB's env-b only.
+	res, envOut := callToolJSON[ListEnvironmentsOutput](t, cs, "list_environments", map[string]any{
+		"project_dir": repoBSub,
+	})
+	if res.IsError || len(envOut.Environments) != 1 || envOut.Environments[0].Name != "env-b" {
+		t.Fatalf("expected repoBSub to succeed with env-b, got isError=%v out=%+v", res.IsError, envOut)
+	}
+
+	// 4. Omitting project_dir falls back to host root repoB even when process cwd is elsewhere.
+	res, envOut = callToolJSON[ListEnvironmentsOutput](t, cs, "list_environments", map[string]any{})
+	if res.IsError || len(envOut.Environments) != 1 || envOut.Environments[0].Name != "env-b" {
+		t.Fatalf("expected empty project_dir to default to host root repoB, got isError=%v out=%+v", res.IsError, envOut)
+	}
+
+	// 5. Non-roots client degrades gracefully to EffectivePolicy(project_dir) without failing.
+	st2, ct2 := mcp.NewInMemoryTransports()
+	ss2, err := broker.MCPServer().Connect(ctx, st2, nil)
+	if err != nil {
+		t.Fatalf("server connect 2: %v", err)
+	}
+	defer func() { _ = ss2.Close() }()
+	noRootsClient := mcp.NewClient(&mcp.Implementation{Name: "no-roots-host", Version: "1.0"}, &mcp.ClientOptions{
+		Capabilities: &mcp.ClientCapabilities{},
+	})
+	cs2, err := noRootsClient.Connect(ctx, ct2, &mcp.ClientSessionOptions{ProtocolVersion: "2025-11-25"})
+	if err != nil {
+		t.Fatalf("client connect 2: %v", err)
+	}
+	defer func() { _ = cs2.Close() }()
+	res, envOut = callToolJSON[ListEnvironmentsOutput](t, cs2, "list_environments", map[string]any{
+		"project_dir": repoA,
+	})
+	if res.IsError || len(envOut.Environments) != 1 || envOut.Environments[0].Name != "env-a" {
+		t.Fatalf("expected non-roots client graceful fallback to repoA env-a, got isError=%v out=%+v", res.IsError, envOut)
+	}
+}

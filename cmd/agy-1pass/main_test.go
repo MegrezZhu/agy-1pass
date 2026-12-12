@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -248,4 +249,99 @@ func TestCLI_SetAccount_AutoDetectViaMCPAndOPCLIFallback(t *testing.T) {
 			t.Fatalf("expected MCP client integration guidance in stderr, got:\n%s", stderr.String())
 		}
 	})
+}
+
+func TestCLI_WorkspaceFlagOnPolicyAndDoctor(t *testing.T) {
+	base := t.TempDir()
+	tmpPolicy := filepath.Join(base, "policy.json")
+	wsDir := filepath.Join(base, "project-alpha")
+	wsSub := filepath.Join(wsDir, "cmd")
+	otherDir := filepath.Join(base, "project-beta")
+	for _, d := range []string{wsDir, wsSub, otherDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	normWS, err := policy.NormalizeWorkspacePath(wsDir)
+	if err != nil {
+		t.Fatalf("NormalizeWorkspacePath: %v", err)
+	}
+
+	// 1. allow-vault, allow-env, allow-host scoped to --workspace (test both flag orders)
+	var stdout, stderr bytes.Buffer
+	code := runWithDeps([]string{"policy", "--policy", tmpPolicy, "--workspace", wsDir, "allow-vault", "DevAlpha"}, strings.NewReader(""), &stdout, &stderr, cliDeps{})
+	if code != 0 || !strings.Contains(stdout.String(), normWS) {
+		t.Fatalf("workspace allow-vault failed: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	code = runWithDeps([]string{"policy", "--policy", tmpPolicy, "allow-env", "--workspace=" + wsDir, "alpha-dev"}, strings.NewReader(""), &stdout, &stderr, cliDeps{})
+	if code != 0 || !strings.Contains(stdout.String(), normWS) {
+		t.Fatalf("workspace allow-env failed: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	code = runWithDeps([]string{"--policy", tmpPolicy, "--workspace", wsDir, "policy", "allow-host", "API_KEY", "api.alpha.example.com"}, strings.NewReader(""), &stdout, &stderr, cliDeps{})
+	if code != 0 || !strings.Contains(stdout.String(), normWS) {
+		t.Fatalf("workspace allow-host failed: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+
+	// Confirm global lists remain empty (strict isolation) and workspace entry has all 3 rules.
+	pol, err := policy.LoadPolicy(tmpPolicy)
+	if err != nil {
+		t.Fatalf("LoadPolicy: %v", err)
+	}
+	if len(pol.AllowedVaults) != 0 || len(pol.AllowedEnvironments) != 0 || len(pol.AllowedHosts) != 0 {
+		t.Fatalf("expected global allowlists to remain empty, got %+v", pol)
+	}
+	wsEntry, ok := pol.Workspaces[normWS]
+	if !ok || len(wsEntry.AllowedVaults) != 1 || wsEntry.AllowedVaults[0] != "DevAlpha" ||
+		len(wsEntry.AllowedEnvironments) != 1 || wsEntry.AllowedEnvironments[0] != "alpha-dev" ||
+		len(wsEntry.AllowedHosts["API_KEY"]) != 1 || wsEntry.AllowedHosts["API_KEY"][0] != "api.alpha.example.com" {
+		t.Fatalf("unexpected workspace policy entry: %+v", wsEntry)
+	}
+
+	// 2. policy show without --workspace lists workspaces map; with --workspace subdir shows effective merged policy.
+	stdout.Reset()
+	stderr.Reset()
+	code = runWithDeps([]string{"policy", "--policy", tmpPolicy, "show"}, strings.NewReader(""), &stdout, &stderr, cliDeps{})
+	if code != 0 || !strings.Contains(stdout.String(), `"workspaces"`) || !strings.Contains(stdout.String(), normWS) {
+		t.Fatalf("policy show (full) failed: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	code = runWithDeps([]string{"policy", "--policy", tmpPolicy, "--workspace", wsSub, "show"}, strings.NewReader(""), &stdout, &stderr, cliDeps{})
+	if code != 0 || !strings.Contains(stdout.String(), "matched: "+normWS) || !strings.Contains(stdout.String(), "DevAlpha") {
+		t.Fatalf("policy show --workspace subdir failed: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+
+	// 3. doctor with --workspace reports configured workspaces and effective allowlists.
+	stdout.Reset()
+	stderr.Reset()
+	code = runWithDeps([]string{"doctor", "--policy", tmpPolicy, "--workspace", wsDir}, strings.NewReader(""), &stdout, &stderr, cliDeps{})
+	if code != 0 || !strings.Contains(stdout.String(), "Workspaces:   1 configured") || !strings.Contains(stdout.String(), "Eff vaults (1): DevAlpha") {
+		t.Fatalf("doctor --workspace failed: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+
+	// 4. --workspace rejected on set-account, init, and mcp.
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"set-account", []string{"policy", "--policy", tmpPolicy, "--workspace", wsDir, "set-account", "--no-verify", "Acct"}},
+		{"init", []string{"policy", "--policy", tmpPolicy, "--workspace", wsDir, "init"}},
+		{"mcp", []string{"mcp", "--policy", tmpPolicy, "--workspace", wsDir}},
+	} {
+		t.Run("rejects_workspace_on_"+tc.name, func(t *testing.T) {
+			stdout.Reset()
+			stderr.Reset()
+			code := runWithDeps(tc.args, strings.NewReader(""), &stdout, &stderr, cliDeps{})
+			if code == 0 || !strings.Contains(stderr.String(), "--workspace is not supported") {
+				t.Fatalf("expected --workspace rejection on %s, got code=%d stderr=%q", tc.name, code, stderr.String())
+			}
+		})
+	}
 }

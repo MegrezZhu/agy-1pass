@@ -6,18 +6,20 @@ A native **Google Antigravity** plugin providing secretless 1Password integratio
 
 `agy-1pass` combines four defense-in-depth layers inside a single Antigravity plugin bundle:
 
-1. **Official 1Password Environments MCP (`agy-1pass_1password`)** — Registers `1password-mcp` from the 1Password Desktop App for parity with 1Password's official Codex and Claude Code plugins (`authenticate`, `list_environments`, `list_secrets`, `create_environment`, `rename_environment`, `append_secrets`, `create_local_env_file`, `list_local_env_files`).
-2. **Local Secretless Go Broker (`agy-1pass_broker`)** — Runs `agy-1pass mcp` over `stdio` on the host using the official `onepassword-sdk-go` and `modelcontextprotocol/go-sdk`. Exposes **zero raw-secret retrieval tools**:
-   - `inspect_manifest` — Inspects project `agy-1pass.json` aliases and compares them against your local `${PLUGIN_DATA}/policy.json`.
+1. **Official 1Password Environments MCP (`agy-1pass_1password`)** — Registers `1password-mcp` from the 1Password Desktop App for parity with 1Password's official Codex and Claude Code plugins:
+   - **6 tools on Windows** (`authenticate`, `list_environments`, `list_secrets`, `create_environment`, `rename_environment`, `append_secrets`).
+   - **8 tools on macOS, Linux, and WSL** (adds `create_local_env_file` and `list_local_env_files` for in-memory UNIX FIFO `.env` mounts).
+2. **Local Secretless Go Broker (`agy-1pass_broker`)** — Runs `agy-1pass mcp` over `stdio` on the host using the official `onepassword-sdk-go` and `modelcontextprotocol/go-sdk`. Exposes **zero raw-secret retrieval tools**; all 7 tools accept an optional `project_dir` for per-workspace policy scoping:
+   - `inspect_manifest` — Inspects a workspace's `agy-1pass.json` (+ optional gitignored `agy-1pass.local.json`), reports `matched_workspace`, and compares declared aliases/hosts against your out-of-workspace `policy.json`.
    - `list_environments` / `list_environment_secrets` — Lists allowlisted Environments and variable *names only* (`reveal=false`).
-   - `search_secrets` — Searches allowlisted vaults and strips all field values, notes, and TOTP codes in-process.
+   - `search_secrets` — Searches allowlisted vaults (optional `query`, `category`, `domain`, `include_fields`, `limit` [default 25, max 50]) and returns metadata + `tags` only (all field values, notes, and TOTP codes stripped in-process).
    - `find_login_hint` — Returns non-secret `{vault_title, item_title, url}` reminders for Antigravity's pause-and-resume browser login handoff.
-   - `authenticated_http` — Injects `{{ALIAS}}` or `{{op://...}}` secrets into HTTPS request headers on the wire with strict host allowlisting, DNS-pinned SSRF protection, disabled redirects, and multi-encoding response scrubbing.
-   - `run_with_secrets` — Injects allowlisted secrets or a 1Password Environment directly into a child process's memory (no shell wrapper, no `.env` file on disk) and multi-encoding scrubs `stdout` and `stderr`.
+   - `authenticated_http` — Requires ≥ 1 non-empty `{{ALIAS}}` or `{{op://...}}` placeholder in non-`Host` HTTPS request headers, enforces out-of-workspace host allowlists (exact hosts + strict single-level `*.example.com`), DNS-pinned SSRF protection, `Proxy: nil`, disabled redirects, 256 KiB cap, 30s/120s timeout, and multi-encoding response scrubbing.
+   - `run_with_secrets` — Requires ≥ 1 secret (`ALIAS`, `op://...`, `NAME=ALIAS`, or `NAME=op://...`) or allowlisted `environment`, injects secrets directly into child process memory (no shell wrapper, no `.env` file on disk), strips inherited parent `OP_*` auth vars, caps stdout/stderr at 256 KiB each (60s/300s timeout), and multi-encoding scrubs outputs.
 3. **Fast `PreToolUse` Guardrail Hook (`hooks.json`)** — Runs `agy-1pass hook` (pure Go stdlib, zero SDK imports, ~5–15 ms startup) on `run_command`, `read_file`, and `view_file`:
    - **Denies** reads of `.env`/`.env.*` (allowing safe templates `.env.example`, `.env.sample`, `.env.template`, `.env.op`, `.env.dist`), private keys (`*.pem`, `*.key`, `id_rsa`, `id_ed25519`, etc.), and credential files (`.git-credentials`, `.netrc`, `.npmrc`, `credentials.json`, etc.).
-   - **Denies** `op read`, `op item get`, `--reveal`, `--no-masking`, `OP_RUN_NO_MASKING`, and shell commands reading `.env`.
-   - **Forces interactive confirmation (`force_ask`)** on `op run` and `op inject`.
+   - **Denies** `op read`, `op item get`, `--reveal`, `--no-masking`, `OP_RUN_NO_MASKING`, and shell file-reading commands (`cat`, `head`, `tail`, `type`, `Get-Content`/`gc`, `more`, `less`, `bat`, `tac`, `nl`, including nested shells and subshells) targeting `.env*`, private keys, or credential files (e.g., `cat ~/.ssh/id_rsa`).
+   - **Forces interactive confirmation (`force_ask`)** on `op run` and `op inject`, and emits `{"decision":"allow"}` for all permitted calls.
 4. **Rules & Progressive-Disclosure Skills** — Always-on security invariants in [`rules/AGENTS.md`](rules/AGENTS.md) plus dedicated workflows in [`skills/1password-environments/SKILL.md`](skills/1password-environments/SKILL.md) and [`skills/1password-secrets/SKILL.md`](skills/1password-secrets/SKILL.md).
 
 ## Prerequisites
@@ -26,7 +28,7 @@ A native **Google Antigravity** plugin providing secretless 1Password integratio
    - Enable **Settings > Developer > Integrate with MCP clients** (required for `1password-mcp`; on macOS 27+, also grant *"Data shared by 1Password"* under **System Settings > Privacy & Security > Files & Folders**).
    - Enable **Settings > Developer > Integrate with other apps** (enables local Desktop App IPC integration used by `onepassword-sdk-go` via Windows Hello, Touch ID, or Linux PolKit).
    - *(Optional headless fallback)*: Set `OP_SERVICE_ACCOUNT_TOKEN` to authenticate via a scoped 1Password Service Account instead of Desktop App integration.
-2. **Go 1.24+** (tested on Go 1.27.x) — only needed if building from source instead of installing a pre-built GitHub Release.
+2. **Go 1.25+** (`go.mod` pins `go 1.27.5`) — only needed if building from source instead of installing a pre-built GitHub Release.
 
 ## Installing from GitHub Releases (Pre-Built Binaries)
 
@@ -81,40 +83,57 @@ agy-1pass doctor
 
 ## Install the Plugin in Antigravity
 
-Choose either a **global** install (available in all workspaces) or a **workspace-scoped** install:
+Install **only the 8 thin plugin bundle files** (`plugin.json`, `mcp_config.json`, `hooks.json`, `README.md`, `assets/logo.svg`, `rules/AGENTS.md`, `skills/1password-environments/SKILL.md`, `skills/1password-secrets/SKILL.md`) — do not copy `.git/`, Go source, or `bin/`, and never create a symlink cycle inside a repository:
 
-- **Global (recommended):** Copy or symlink this repository into `~/.gemini/config/plugins/agy-1pass` (Windows: `%USERPROFILE%\.gemini\config\plugins\agy-1pass`).
-- **Workspace-scoped:** Copy this repository into `<your-repo>/.agents/plugins/agy-1pass`, or register its path in `<your-repo>/.agents/plugins.json`.
+- **Global (recommended — available in all workspaces):** Copy those 8 files (preserving subdirectories) into `~/.gemini/config/plugins/agy-1pass` (Windows: `%USERPROFILE%\.gemini\config\plugins\agy-1pass`).
+- **Workspace-scoped:** Copy those 8 files into `<your-repo>/.agents/plugins/agy-1pass`, **or** register a **parent** directory containing the plugin folder in `<your-repo>/.agents/plugins.json` (`entries[].path` is scanned one level deep):
+  ```json
+  {
+    "entries": [
+      { "path": "..", "include_only": ["agy-1pass"] }
+    ]
+  }
+  ```
 
-Antigravity discovers new plugins live without a restart. If you rebuild the `agy-1pass` binary while Antigravity is open, restart `agy-1pass_broker` from **Additional Options (...) > MCP Servers** (or restart Antigravity once if `PATH` was updated while Antigravity was running).
+Antigravity discovers new plugins live — open `[agy-1pass](customization://agy-1pass)` (or **Customizations > Plugins**; `/mcp` in Antigravity CLI) to inspect/toggle it, and start a **new conversation** after installing so newly added MCP tools and `PreToolUse` hooks attach cleanly. If you rebuild the `agy-1pass` binary while Antigravity is open, restart `agy-1pass_broker` from **MCP Servers** settings (or restart Antigravity once if `PATH` was updated while Antigravity was running).
 
-## Configuring `${PLUGIN_DATA}/policy.json`
+## Configuring `policy.json` (Global & Per-Workspace Scoping)
 
-`agy-1pass` is **default-deny**: until you explicitly allowlist vaults, Environments, and egress hosts in your local policy file, the broker refuses all secret operations.
+`agy-1pass` is **default-deny**: until you explicitly allowlist vaults, Environments, and egress hosts in your out-of-workspace `policy.json`, the broker refuses all secret operations.
 
-- **Automatic policy path resolution:** Policy files are stored outside any Git repository (with `0600` permissions where supported) using this precedence order:
-  1. Explicit `--policy <path>` flag (supported on `agy-1pass policy ...` and `agy-1pass doctor`).
-  2. `${PLUGIN_DATA}/policy.json` when `PLUGIN_DATA` is set (automatically exported by Antigravity to plugin MCP servers and hooks).
-  3. **Auto-detected global Antigravity plugin:** When `PLUGIN_DATA` is unset in a standalone terminal and `~/.gemini/config/plugins/agy-1pass` exists, `agy-1pass` automatically targets `~/.gemini/antigravity/plugin_data/agy-1pass/policy.json` — no manual `PLUGIN_DATA` export required on Windows, macOS, or Linux.
+### Policy Path Precedence & Global vs. Workspace Scope
+
+- **Automatic policy path resolution** (`0600` permissions where supported):
+  1. Explicit `--policy <path>` flag (supported on `agy-1pass mcp`, `agy-1pass policy`, and `agy-1pass doctor`).
+  2. `${PLUGIN_DATA}/policy.json` when `PLUGIN_DATA` is set (automatically exported by Antigravity for globally installed plugins as `~/.gemini/antigravity/plugin_data/agy-1pass`).
+  3. **Auto-detected global Antigravity plugin:** When `PLUGIN_DATA` is unset in a standalone terminal and `~/.gemini/config/plugins/agy-1pass` exists, `agy-1pass` automatically targets `~/.gemini/antigravity/plugin_data/agy-1pass/policy.json` — no manual `PLUGIN_DATA` export needed.
   4. Fallback to your OS user config directory (`<UserConfigDir>/agy-1pass/policy.json`).
   Run `agy-1pass doctor` to verify the active policy path and resolution source.
+- **Global vs. per-workspace policy scoping:**
+  - `policy.json` always lives **outside** agent-writable workspaces. By default, top-level allowlists apply globally across all workspaces, whereas `agy-1pass.json` and `agy-1pass.local.json` are per-workspace non-authoritative alias/binding files.
+  - For **safe per-workspace isolation**, add workspace-scoped rules under the `"workspaces"` map **inside** your out-of-workspace `policy.json` using `--workspace <dir>`. The broker computes the longest canonical directory-prefix match (`repo-a` matches `repo-a/sub`, never `repo-a-evil`) and enforces `effective = global ∪ matched workspace`. Keep top-level `allowedVaults`/`allowedEnvironments`/`allowedHosts` empty (`[]`/`{}`) for strict per-workspace isolation so untrusted repositories receive zero access.
+  - **CRITICAL SECURITY WARNING:** **Never** place `policy.json` — or a workspace `.agents/mcp_config.json` overriding `--policy` — inside a Git repository or agent-writable workspace! A prompt-injected agent (or malicious cloned repo) could edit workspace files via `write_file`/`edit_file` and self-approve arbitrary vaults and egress hosts.
+  - **MCP `roots` & shared-vault hygiene:** When the MCP host advertises `roots`, `agy-1pass_broker` verifies that `project_dir` (and `dir` on `run_with_secrets`) stays inside host-reported workspace roots. When a host does not advertise `roots`, rely on Antigravity's MCP `"Ask"` confirmation (which displays `project_dir`), and key `allowedHosts` by exact `op://<vault_id>/<item_id>/<field>` ref (instead of a bare alias) whenever sharing a vault across repositories so an untrusted repo's `agy-1pass.json` cannot rebind an alias.
 - **Account selection (interactive auto-detect recommended):**
   - Run `agy-1pass policy set-account` (with no arguments, or `--detect`) to open 1Password Desktop's native account chooser via `1password-mcp` (falling back to `op account list --format json` if `1password-mcp` is unavailable), verify the detected Account ID via `DesktopAuth`, and save it to `policy.json` — avoiding display-name punctuation mismatches such as curly apostrophe `’` vs ASCII `'`.
-  - Or pass an account name/ID manually with `agy-1pass policy set-account "<name>"`: `agy-1pass` verifies it against 1Password Desktop before saving (automatically retrying ASCII `'` ↔ Unicode curly apostrophe `’` if 1Password reports `Account not found`), or pass `--no-verify` for offline/headless setup. You can also override the account via `OP_ACCOUNT_NAME`.
+  - Or pass an explicit account name/ID with `agy-1pass policy set-account "<name>"`: `agy-1pass` validates it against 1Password Desktop before saving (automatically retrying ASCII `'` ↔ Unicode curly apostrophe `’` on `Account not found`), or add `--no-verify` for offline/headless setup (`--no-verify` requires an explicit name/ID and cannot be combined with `--detect`).
+  - `OP_ACCOUNT_NAME` is a **fallback when `defaultAccount` is unset in `policy.json`** (it does not override an explicit `defaultAccount`).
 
 Initialize and configure your allowlist using the CLI:
 
 ```bash
 agy-1pass policy init
-agy-1pass policy set-account                 # interactive auto-detect (recommended)
-# or manually: agy-1pass policy set-account "My Account"
-agy-1pass policy allow-vault Dev
-agy-1pass policy allow-env my-app-dev
-agy-1pass policy allow-host OPENAI_API_KEY api.openai.com
-agy-1pass policy show
+agy-1pass policy set-account                                    # interactive auto-detect (recommended)
+# or manually: agy-1pass policy set-account "My Account" [--no-verify]
+
+# Scope grants to a single workspace (omit --workspace <dir> for global grants):
+agy-1pass policy --workspace /path/to/my-app allow-vault Dev
+agy-1pass policy --workspace /path/to/my-app allow-env my-app-dev
+agy-1pass policy --workspace /path/to/my-app allow-host OPENAI_API_KEY api.openai.com
+agy-1pass policy --workspace /path/to/my-app show
 ```
 
-See [`examples/policy.example.json`](examples/policy.example.json) for the full policy schema.
+See [`examples/policy.example.json`](examples/policy.example.json) for the full policy schema (including `"workspaces"`).
 
 ### Declaring Project Aliases (`agy-1pass.json`)
 
@@ -132,7 +151,7 @@ Optionally commit a non-secret `agy-1pass.json` manifest at the root of a projec
 }
 ```
 
-> **Important:** `allowedHosts` inside a repository's `agy-1pass.json` is **informational only** (it helps `inspect_manifest` tell you which hosts a project expects). An untrusted repository can **never** self-approve vaults, Environments, or egress hosts — every grant must exist in your local `${PLUGIN_DATA}/policy.json`.
+> **Important:** `allowedHosts` inside a repository's `agy-1pass.json` is **informational only** (it helps `inspect_manifest` tell you which hosts a project expects). An untrusted repository can **never** self-approve vaults, Environments, or egress hosts — every grant must exist in your out-of-workspace `policy.json`.
 
 ## Honest Security Model
 
@@ -140,29 +159,30 @@ No local tool can turn a hostile local subprocess into a hardware enclave. `agy-
 
 | Workflow | Boundary Strength | What It Protects Against | Honest Limitations |
 | :--- | :--- | :--- | :--- |
-| **`authenticated_http`** | **Strongest** | Secret never enters LLM context, never enters a child process, never touches disk. Enforces HTTPS-only, local `policy.json` host allowlist (no `*` wildcard), DNS-pinned SSRF blocking (loopback, RFC1918, link-local / cloud metadata `169.254.169.254`, CGNAT, IPv4-mapped IPv6), disabled 3xx redirects, header-only placeholders, and multi-encoding scrubbing on responses and errors. | Cannot stop a compromised remote API server that you explicitly allowlisted from misusing credentials sent to it. |
-| **`run_with_secrets`** | **Practical (Process-Scoped)** | Direct `exec.CommandContext` (no shell wrapper); blocks direct env-dumpers (`env`, `printenv`, `set`, `op read`, etc.); injects secrets into child memory only; scrubs raw, base64, URL-encoded, hex, and JSON-escaped secret variants from `stdout` and `stderr`. Works natively on Windows, macOS, and Linux. | Code executing *inside* the child process has access to its own environment variables and could exfiltrate them over the network or via custom encodings if the command itself is untrusted. Prefer `authenticated_http` for API calls and run only trusted commands/tests. |
+| **`authenticated_http`** | **Strongest** | Secret never enters LLM context, never enters a child process, never touches disk. Requires ≥ 1 non-empty `{{...}}` placeholder in non-`Host` headers; enforces HTTPS-only, `Proxy: nil`, out-of-workspace `policy.json` host allowlist (exact hosts + strict single-level `*.example.com`; rejects `*` and `*.com`), `Host` override blocking, DNS-pinned SSRF blocking (loopback, RFC1918, link-local / cloud metadata `169.254.169.254`, CGNAT, IPv4-mapped IPv6), disabled 3xx redirects, 256 KiB response cap (30s default / 120s max timeout), and multi-encoding scrubbing on responses and errors. | Cannot stop a compromised remote API server that you explicitly allowlisted from misusing credentials sent to it. Multi-encoding scrubbing skips secrets shorter than 4 bytes to prevent false-positive corruption. |
+| **`run_with_secrets`** | **Practical (Process-Scoped)** | Requires ≥ 1 secret or `environment`; direct `exec.CommandContext` (no shell wrapper); blocks direct env-dumpers (`env`, `printenv`, `set`, `op read`, etc.); strips inherited parent `OP_SERVICE_ACCOUNT_TOKEN`, `OP_CONNECT_TOKEN`, `OP_CONNECT_HOST`, `OP_RUN_NO_MASKING`, and `OP_SESSION_*`; injects secrets into child memory only; caps `stdout`/`stderr` at 256 KiB each (60s default / 300s max timeout) and scrubs raw, base64, URL-encoded, hex, and JSON-escaped secret variants (≥ 4 bytes). Works natively on Windows, macOS, and Linux. | Code executing *inside* the child process has access to its own environment variables and could exfiltrate them over the network or via custom encodings if the command itself is untrusted. Prefer `authenticated_http` for API calls and run only trusted commands/tests. |
 | **Website login (`find_login_hint` + pause-and-resume)** | **Human-in-the-Loop** | Passwords, passkeys, and TOTP codes never enter LLM context or browser automation tools. `find_login_hint` returns only `{vault_title, item_title, url}` while the user signs in directly. | Requires manual user sign-in step (intentional). |
-| **`PreToolUse` hook (`agy-1pass hook`)** | **Defense-in-Depth Guardrail** | Blocks accidental `.env`/key file reads and `op read`/`--reveal`/`--no-masking` commands; enforces `force_ask` on `op run`/`op inject`. | Per Antigravity's hook contract, user/workspace `PreToolUse` hooks **fail open** if the hook binary is missing or crashes — keep `agy-1pass` on `PATH` and verify with `agy-1pass doctor`. |
+| **`PreToolUse` hook (`agy-1pass hook`)** | **Defense-in-Depth Guardrail** | Blocks accidental `.env*`/private-key/credential file reads (including shell readers like `cat`, `Get-Content`, etc., and nested shells) and `op read`/`op item get`/`--reveal`/`--no-masking` commands; enforces `force_ask` on `op run`/`op inject`; emits `{"decision":"allow"}` for permitted calls. | Per Antigravity's hook contract, user/workspace `PreToolUse` hooks **fail open** if the hook binary is missing or crashes — keep `agy-1pass` on `PATH` and verify with `agy-1pass doctor`. |
 
 ### Additional Notes
 
-- **1Password Desktop App Auth scope:** 1Password Desktop App integration authorizes the local `agy-1pass` process for the unlocked account for up to 10 minutes of inactivity (or until 1Password locks). `agy-1pass` enforces its own default-deny `${PLUGIN_DATA}/policy.json` vault and Environment allowlists in-process on every tool call so the agent can never enumerate or use unapproved vaults. For stricter vault-level isolation at the 1Password layer itself, use a scoped Service Account (`OP_SERVICE_ACCOUNT_TOKEN`).
-- **Windows vs. macOS / Linux / WSL:** 1Password's local `.env` FIFO mounts (`create_local_env_file` in `1password-mcp`) rely on UNIX named pipes and work on macOS, Linux, and WSL only. On native Windows, use `agy-1pass`'s `run_with_secrets` (with `"environment": "..."`) for first-class Environment injection with Windows Hello and zero `.env` files on disk.
+- **1Password Desktop App Auth scope:** 1Password Desktop App integration authorizes the local `agy-1pass` process for the unlocked account for up to 10 minutes of inactivity (or until 1Password locks). `agy-1pass` enforces its own default-deny out-of-workspace `policy.json` vault and Environment allowlists in-process on every tool call so the agent can never enumerate or use unapproved vaults. For stricter vault-level isolation at the 1Password layer itself, use a scoped Service Account (`OP_SERVICE_ACCOUNT_TOKEN`).
+- **Windows vs. macOS / Linux / WSL:** 1Password's local `.env` FIFO mounts (`create_local_env_file` and `list_local_env_files` in `1password-mcp`) rely on UNIX named pipes and are exposed on macOS, Linux, and WSL only (Windows `1password-mcp` exposes the 6 Environment management tools). On native Windows, use `agy-1pass`'s `run_with_secrets` (with `"environment": "..."` and `"project_dir": "..."`) for first-class Environment injection with Windows Hello and zero `.env` files on disk.
 
 ## CLI Reference
 
 | Command | Purpose |
 | :--- | :--- |
-| `agy-1pass mcp` | Start the `agy-1pass_broker` stdio MCP server (logs strictly to `stderr`). |
-| `agy-1pass hook` | Run the Antigravity `PreToolUse` guardrail hook reading camelCase JSON on `stdin` and writing JSON on `stdout`. |
-| `agy-1pass policy [--policy <path>] show` | Display the active policy path and allowlists (never prints secret values). |
-| `agy-1pass policy [--policy <path>] init` | Create an empty default-deny `policy.json` if missing. |
-| `agy-1pass policy [--policy <path>] set-account [--detect \| <name>] [--no-verify]` | Interactively auto-detect and verify your 1Password Desktop Account ID (no args / `--detect`), or validate and set a specific account name/ID (with automatic `'` ↔ `’` retry; `--no-verify` skips live verification). |
-| `agy-1pass policy [--policy <path>] allow-vault <id-or-name>` | Add a vault ID or name to `allowedVaults`. |
-| `agy-1pass policy [--policy <path>] allow-env <id-or-name>` | Add an Environment ID or name to `allowedEnvironments`. |
-| `agy-1pass policy [--policy <path>] allow-host <alias-or-ref> <hostname>` | Approve an egress hostname for an alias or `op://` ref. |
-| `agy-1pass doctor [--policy <path>]` | Read-only health check (OS/arch, Go version, `1password-mcp`, native SDK IPC library, active policy path + resolution source, and allowlist summary). |
+| `agy-1pass mcp [--policy <path>]` | Start the `agy-1pass_broker` stdio MCP server (logs strictly to `stderr`). |
+| `agy-1pass hook` | Run the Antigravity `PreToolUse` guardrail hook reading camelCase JSON on `stdin` and writing `{"decision":"allow"\|"deny"\|"force_ask",...}` on `stdout`. |
+| `agy-1pass policy [--policy <path>] [--workspace <dir>] show` | Display the active policy path, global allowlists, and configured workspaces (or effective merged policy for `--workspace`). Never prints secret values. |
+| `agy-1pass policy [--policy <path>] init` | Create an empty default-deny `policy.json` if missing (`--workspace` not allowed). |
+| `agy-1pass policy [--policy <path>] set-account [--detect]` | Interactively auto-detect and verify your global 1Password Desktop Account ID (`--workspace` and `--no-verify` not allowed). |
+| `agy-1pass policy [--policy <path>] set-account <name-or-id> [--no-verify]` | Validate and set a specific global `defaultAccount` (automatic `'` ↔ `’` retry; `--no-verify` skips live verification; `--workspace` not allowed). |
+| `agy-1pass policy [--policy <path>] [--workspace <dir>] allow-vault <id-or-name>` | Add a vault ID or name to global or workspace `allowedVaults`. |
+| `agy-1pass policy [--policy <path>] [--workspace <dir>] allow-env <id-or-name>` | Add an Environment ID or name to global or workspace `allowedEnvironments`. |
+| `agy-1pass policy [--policy <path>] [--workspace <dir>] allow-host <alias-or-ref> <hostname>` | Approve an exact hostname or strict single-level `*.example.com` pattern for an alias or `op://` ref (global or workspace). |
+| `agy-1pass doctor [--policy <path>] [--workspace <dir>]` | Read-only health check (OS/arch, Go version, `1password-mcp`, native SDK IPC library, active policy path + resolution source, workspace count / matched workspace). |
 | `agy-1pass version` | Print `agy-1pass` version information. |
 
 ## CI & Cutting a Release (Maintainers)

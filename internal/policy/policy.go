@@ -11,6 +11,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
+	"sort"
 	"strings"
 	"unicode"
 )
@@ -24,13 +26,22 @@ const (
 	localManifestFileName = "agy-1pass.local.json"
 )
 
+// WorkspacePolicy defines per-workspace allowlists stored inside the out-of-workspace
+// policy.json under Policy.Workspaces.
+type WorkspacePolicy struct {
+	AllowedVaults       []string            `json:"allowedVaults,omitempty"`
+	AllowedEnvironments []string            `json:"allowedEnvironments,omitempty"`
+	AllowedHosts        map[string][]string `json:"allowedHosts,omitempty"`
+}
+
 // Policy defines the local, user-controlled allowlists that authorize vault,
 // Environment, and outbound host access. Empty lists are default-deny.
 type Policy struct {
-	DefaultAccount      string              `json:"defaultAccount,omitempty"`
-	AllowedVaults       []string            `json:"allowedVaults"`
-	AllowedEnvironments []string            `json:"allowedEnvironments"`
-	AllowedHosts        map[string][]string `json:"allowedHosts"`
+	DefaultAccount      string                     `json:"defaultAccount,omitempty"`
+	AllowedVaults       []string                   `json:"allowedVaults"`
+	AllowedEnvironments []string                   `json:"allowedEnvironments"`
+	AllowedHosts        map[string][]string        `json:"allowedHosts"`
+	Workspaces          map[string]WorkspacePolicy `json:"workspaces,omitempty"`
 }
 
 // SecretBinding maps an alias in a repository manifest to a 1Password op:// reference.
@@ -229,6 +240,11 @@ func LoadPolicy(path string) (*Policy, error) {
 	if err := decodeStrictJSONObject(data, &p); err != nil {
 		return nil, fmt.Errorf("parse policy file %q: %w", path, err)
 	}
+	for k := range p.Workspaces {
+		if strings.TrimSpace(k) == "" {
+			return nil, fmt.Errorf("parse policy file %q: workspaces contains an empty path key", path)
+		}
+	}
 	normalizePolicy(&p)
 	return &p, nil
 }
@@ -247,6 +263,7 @@ func SavePolicy(path string, p *Policy) error {
 		AllowedVaults:       cloneSliceNonNil(p.AllowedVaults),
 		AllowedEnvironments: cloneSliceNonNil(p.AllowedEnvironments),
 		AllowedHosts:        cloneHostMapNonNil(p.AllowedHosts),
+		Workspaces:          cloneWorkspacesMap(p.Workspaces),
 	}
 
 	data, err := json.MarshalIndent(out, "", "  ")
@@ -448,6 +465,238 @@ func (p *Policy) ResolveBinding(manifest *ProjectManifest, aliasOrRef string) (r
 		return "", "", fmt.Errorf("vault %q for alias %q is not allowlisted in local policy", parsed.Vault, aliasOrRef)
 	}
 	return parsed.Raw, aliasOrRef, nil
+}
+
+// NormalizeWorkspacePath canonicalizes a workspace directory path for storage and matching:
+// filepath.Abs -> filepath.Clean -> best-effort filepath.EvalSymlinks -> forward slashes ->
+// strip trailing slash (while preserving "/" and Windows drive root "C:/").
+func NormalizeWorkspacePath(dir string) (string, error) {
+	trimmed := strings.TrimSpace(dir)
+	if trimmed == "" {
+		return "", errors.New("workspace directory path must not be empty")
+	}
+	abs, err := filepath.Abs(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("resolve workspace path %q: %w", dir, err)
+	}
+	cleaned := filepath.Clean(abs)
+	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil && strings.TrimSpace(resolved) != "" {
+		cleaned = filepath.Clean(resolved)
+	}
+	slashed := filepath.ToSlash(cleaned)
+	// Canonicalize Windows drive letter to uppercase for consistent storage.
+	if len(slashed) >= 2 && slashed[1] == ':' && slashed[0] >= 'a' && slashed[0] <= 'z' {
+		slashed = strings.ToUpper(slashed[:1]) + slashed[1:]
+	}
+	return trimTrailingSlashPreserveRoot(slashed), nil
+}
+
+// IsPathWithinDir reports whether targetDir is equal to or a strict subdirectory of rootDir
+// using canonical directory-boundary matching (never matching sibling prefixes like repo-a-evil).
+func IsPathWithinDir(targetDir, rootDir string) (bool, error) {
+	normTarget, err := NormalizeWorkspacePath(targetDir)
+	if err != nil {
+		return false, err
+	}
+	normRoot, err := NormalizeWorkspacePath(rootDir)
+	if err != nil {
+		return false, err
+	}
+	return pathMatchesPrefixForOS(normTarget, normRoot, runtime.GOOS), nil
+}
+
+// EffectivePolicy computes the effective Policy for projectDir by taking a fresh copy of
+// global allowlists and unioning the longest canonical directory-prefix match from p.Workspaces.
+// The receiver p is never mutated, and returned slices/maps never alias p's internals.
+func (p *Policy) EffectivePolicy(projectDir string) (effective *Policy, matchedWorkspace string) {
+	if p == nil {
+		return newEmptyPolicy(), ""
+	}
+	eff := &Policy{
+		DefaultAccount:      p.DefaultAccount,
+		AllowedVaults:       cloneSliceNonNil(p.AllowedVaults),
+		AllowedEnvironments: cloneSliceNonNil(p.AllowedEnvironments),
+		AllowedHosts:        cloneHostMapNonNil(p.AllowedHosts),
+	}
+
+	trimmedDir := strings.TrimSpace(projectDir)
+	if trimmedDir == "" || len(p.Workspaces) == 0 {
+		return eff, ""
+	}
+
+	normTarget, err := NormalizeWorkspacePath(trimmedDir)
+	if err != nil {
+		return eff, ""
+	}
+
+	keys := make([]string, 0, len(p.Workspaces))
+	for k := range p.Workspaces {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	var bestOrigKey string
+	var bestNormLen int
+	var bestMatched bool
+
+	for _, origKey := range keys {
+		normKey, err := NormalizeWorkspacePath(origKey)
+		if err != nil {
+			continue
+		}
+		if !pathMatchesPrefixForOS(normTarget, normKey, runtime.GOOS) {
+			continue
+		}
+		if !bestMatched || len(normKey) > bestNormLen {
+			bestOrigKey = origKey
+			bestNormLen = len(normKey)
+			bestMatched = true
+		}
+	}
+
+	if !bestMatched {
+		return eff, ""
+	}
+
+	ws := p.Workspaces[bestOrigKey]
+	for _, v := range ws.AllowedVaults {
+		eff.AllowedVaults = appendUniqueString(eff.AllowedVaults, v)
+	}
+	for _, e := range ws.AllowedEnvironments {
+		eff.AllowedEnvironments = appendUniqueString(eff.AllowedEnvironments, e)
+	}
+	for hostKey, hosts := range ws.AllowedHosts {
+		for _, h := range hosts {
+			eff.AllowedHosts[hostKey] = appendUniqueFoldString(eff.AllowedHosts[hostKey], h)
+		}
+	}
+
+	return eff, bestOrigKey
+}
+
+// EnsureWorkspace normalizes dir, ensures a WorkspacePolicy entry exists in p.Workspaces
+// (reusing an existing case-equivalent key on Windows), and returns the canonical key.
+func (p *Policy) EnsureWorkspace(dir string) (string, error) {
+	if p == nil {
+		return "", errors.New("policy is nil")
+	}
+	norm, err := NormalizeWorkspacePath(dir)
+	if err != nil {
+		return "", err
+	}
+	if p.Workspaces == nil {
+		p.Workspaces = make(map[string]WorkspacePolicy)
+	}
+
+	targetCmp := canonicalWorkspaceCompareKeyForOS(norm, runtime.GOOS)
+	keys := make([]string, 0, len(p.Workspaces))
+	for k := range p.Workspaces {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	for _, existingKey := range keys {
+		existingNorm, normErr := NormalizeWorkspacePath(existingKey)
+		if normErr != nil {
+			continue
+		}
+		if canonicalWorkspaceCompareKeyForOS(existingNorm, runtime.GOOS) == targetCmp {
+			ws := p.Workspaces[existingKey]
+			if ws.AllowedHosts == nil {
+				ws.AllowedHosts = make(map[string][]string)
+			}
+			p.Workspaces[existingKey] = ws
+			return existingKey, nil
+		}
+	}
+
+	p.Workspaces[norm] = WorkspacePolicy{
+		AllowedHosts: make(map[string][]string),
+	}
+	return norm, nil
+}
+
+func trimTrailingSlashPreserveRoot(p string) string {
+	for len(p) > 1 && strings.HasSuffix(p, "/") {
+		// Preserve Windows drive root like "C:/".
+		if len(p) == 3 && p[1] == ':' && isASCIIAlpha(p[0]) {
+			break
+		}
+		p = strings.TrimSuffix(p, "/")
+	}
+	return p
+}
+
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func canonicalWorkspaceCompareKeyForOS(normPath, goos string) string {
+	normPath = trimTrailingSlashPreserveRoot(normPath)
+	if goos == "windows" {
+		return strings.ToLower(normPath)
+	}
+	return normPath
+}
+
+func pathMatchesPrefixForOS(targetNorm, prefixNorm, goos string) bool {
+	target := canonicalWorkspaceCompareKeyForOS(targetNorm, goos)
+	prefix := canonicalWorkspaceCompareKeyForOS(prefixNorm, goos)
+	if target == "" || prefix == "" {
+		return false
+	}
+	if target == prefix {
+		return true
+	}
+	if strings.HasSuffix(prefix, "/") {
+		return strings.HasPrefix(target, prefix)
+	}
+	return strings.HasPrefix(target, prefix+"/")
+}
+
+func appendUniqueString(slice []string, item string) []string {
+	for _, existing := range slice {
+		if existing == item {
+			return slice
+		}
+	}
+	return append(slice, item)
+}
+
+func appendUniqueFoldString(slice []string, item string) []string {
+	for _, existing := range slice {
+		if strings.EqualFold(existing, item) {
+			return slice
+		}
+	}
+	return append(slice, item)
+}
+
+func cloneWorkspacesMap(in map[string]WorkspacePolicy) map[string]WorkspacePolicy {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]WorkspacePolicy, len(in))
+	for k, ws := range in {
+		var hosts map[string][]string
+		if len(ws.AllowedHosts) > 0 {
+			hosts = cloneHostMapNonNil(ws.AllowedHosts)
+		}
+		var vaults []string
+		if len(ws.AllowedVaults) > 0 {
+			vaults = cloneSliceNonNil(ws.AllowedVaults)
+		}
+		var envs []string
+		if len(ws.AllowedEnvironments) > 0 {
+			envs = cloneSliceNonNil(ws.AllowedEnvironments)
+		}
+		out[k] = WorkspacePolicy{
+			AllowedVaults:       vaults,
+			AllowedEnvironments: envs,
+			AllowedHosts:        hosts,
+		}
+	}
+	return out
 }
 
 func newEmptyPolicy() *Policy {

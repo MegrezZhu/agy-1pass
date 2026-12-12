@@ -232,8 +232,8 @@ func (c *SDKClient) resolveAuth() (resolvedAuth, error) {
 	}
 
 	return resolvedAuth{}, fmt.Errorf(
-		"%w: set defaultAccount via `agy-1pass policy set-account <account-name>` "+
-			"(using the account name shown in the 1Password Desktop sidebar) or set %s, "+
+		"%w: run `agy-1pass policy set-account` (no arguments) to interactively auto-detect your 1Password Desktop Account ID, "+
+			"or pass an explicit account name/ID (`agy-1pass policy set-account \"<account-name>\"`), or set %s, "+
 			"and enable 1Password Desktop > Settings > Developer > Integrate with other apps "+
 			"(or set %s for headless Service Account access)",
 		ErrNotConfigured, EnvAccountName, EnvServiceAccountToken,

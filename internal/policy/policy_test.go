@@ -545,3 +545,221 @@ func TestResolveBindingAndUntrustedManifestCannotApproveHosts(t *testing.T) {
 		t.Errorf("expected error for traversal op:// ref")
 	}
 }
+
+func TestPathMatchesPrefixBoundaryAndOSCase(t *testing.T) {
+	tests := []struct {
+		name   string
+		target string
+		prefix string
+		goos   string
+		want   bool
+	}{
+		{"exact match windows", "E:/dev/repo-a", "E:/dev/repo-a", "windows", true},
+		{"case insensitive match windows", "e:/dev/REPO-A/sub/pkg", "E:/dev/repo-a", "windows", true},
+		{"sibling prefix attack blocked windows", "E:/dev/repo-a-evil", "E:/dev/repo-a", "windows", false},
+		{"sibling prefix subdir attack blocked", "E:/dev/repo-a-evil/sub", "E:/dev/repo-a", "windows", false},
+		{"windows drive root", "E:/dev/repo-a", "E:/", "windows", true},
+		{"different windows drive root", "C:/dev/repo-a", "E:/", "windows", false},
+		{"exact match linux", "/home/alice/repo-a", "/home/alice/repo-a", "linux", true},
+		{"subdir match linux", "/home/alice/repo-a/cmd/app", "/home/alice/repo-a", "linux", true},
+		{"case sensitive mismatch linux", "/home/alice/Repo-A", "/home/alice/repo-a", "linux", false},
+		{"sibling prefix blocked linux", "/home/alice/repo-a2", "/home/alice/repo-a", "linux", false},
+		{"posix root", "/home/alice/repo-a", "/", "linux", true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := pathMatchesPrefixForOS(tc.target, tc.prefix, tc.goos)
+			if got != tc.want {
+				t.Fatalf("pathMatchesPrefixForOS(%q, %q, %q) = %v, want %v", tc.target, tc.prefix, tc.goos, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestWorkspacePolicy_IsolationLongestPrefixAndImmutability(t *testing.T) {
+	baseDir := t.TempDir()
+	repoA := filepath.Join(baseDir, "repo-a")
+	repoASub := filepath.Join(repoA, "services", "api")
+	repoAEvil := filepath.Join(baseDir, "repo-a-evil")
+	repoB := filepath.Join(baseDir, "repo-b")
+	repoC := filepath.Join(baseDir, "repo-c")
+	for _, d := range []string{repoA, repoASub, repoAEvil, repoB, repoC} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	normA, err := NormalizeWorkspacePath(repoA)
+	if err != nil {
+		t.Fatalf("NormalizeWorkspacePath(repoA): %v", err)
+	}
+	normASub, err := NormalizeWorkspacePath(repoASub)
+	if err != nil {
+		t.Fatalf("NormalizeWorkspacePath(repoASub): %v", err)
+	}
+	normB, err := NormalizeWorkspacePath(repoB)
+	if err != nil {
+		t.Fatalf("NormalizeWorkspacePath(repoB): %v", err)
+	}
+
+	// 1. Strict isolation: empty global allowlists + 2 workspaces + nested workspace override.
+	pol := &Policy{
+		DefaultAccount:      "ACCT_TEST",
+		AllowedVaults:       []string{},
+		AllowedEnvironments: []string{},
+		AllowedHosts:        map[string][]string{},
+		Workspaces: map[string]WorkspacePolicy{
+			normA: {
+				AllowedVaults:       []string{"VaultA"},
+				AllowedEnvironments: []string{"env-a"},
+				AllowedHosts:        map[string][]string{"KEY_A": {"api.a.example.com"}},
+			},
+			normASub: {
+				AllowedVaults:       []string{"VaultASub"},
+				AllowedEnvironments: []string{"env-a-sub"},
+				AllowedHosts:        map[string][]string{"KEY_SUB": {"sub.a.example.com"}},
+			},
+			normB: {
+				AllowedVaults:       []string{"VaultB"},
+				AllowedEnvironments: []string{"env-b"},
+				AllowedHosts:        map[string][]string{"KEY_B": {"api.b.example.com"}},
+			},
+		},
+	}
+
+	// Repo A gets VaultA only, NOT VaultB.
+	effA, matched := pol.EffectivePolicy(repoA)
+	if matched != normA {
+		t.Fatalf("matched = %q, want %q", matched, normA)
+	}
+	if !effA.IsVaultAllowed("v1", "VaultA") || effA.IsVaultAllowed("v2", "VaultB") {
+		t.Fatalf("repoA vault isolation failed: %+v", effA.AllowedVaults)
+	}
+	if !effA.IsEnvironmentAllowed("e1", "env-a") || effA.IsEnvironmentAllowed("e2", "env-b") {
+		t.Fatalf("repoA env isolation failed: %+v", effA.AllowedEnvironments)
+	}
+	if !effA.IsHostAllowed("KEY_A", "api.a.example.com") || effA.IsHostAllowed("KEY_B", "api.b.example.com") {
+		t.Fatalf("repoA host isolation failed: %+v", effA.AllowedHosts)
+	}
+
+	// Nested subdir inside repoA matches longest prefix (normASub) over normA.
+	nestedDeep := filepath.Join(repoASub, "cmd")
+	effSub, matchedSub := pol.EffectivePolicy(nestedDeep)
+	if matchedSub != normASub {
+		t.Fatalf("expected longest prefix %q, got %q", normASub, matchedSub)
+	}
+	if !effSub.IsVaultAllowed("vs", "VaultASub") || effSub.IsVaultAllowed("va", "VaultA") {
+		t.Fatalf("expected longest-prefix workspace rules only, got vaults=%+v", effSub.AllowedVaults)
+	}
+
+	// Subdir under repoA outside repoASub inherits repoA.
+	otherSubA := filepath.Join(repoA, "web")
+	effOtherSubA, matchedOtherSubA := pol.EffectivePolicy(otherSubA)
+	if matchedOtherSubA != normA || !effOtherSubA.IsVaultAllowed("va", "VaultA") {
+		t.Fatalf("expected repoA/web to inherit repoA, got matched=%q vaults=%+v", matchedOtherSubA, effOtherSubA.AllowedVaults)
+	}
+
+	// Sibling repo-a-evil MUST NOT match repo-a!
+	effEvil, matchedEvil := pol.EffectivePolicy(repoAEvil)
+	if matchedEvil != "" || effEvil.IsVaultAllowed("va", "VaultA") {
+		t.Fatalf("SECURITY VIOLATION: sibling %q matched %q (vaults=%+v)", repoAEvil, matchedEvil, effEvil.AllowedVaults)
+	}
+
+	// Untrusted repo-c matches nothing and is denied all.
+	effC, matchedC := pol.EffectivePolicy(repoC)
+	if matchedC != "" || effC.IsVaultAllowed("va", "VaultA") || effC.IsVaultAllowed("vb", "VaultB") {
+		t.Fatalf("untrusted repoC should be default-deny: matched=%q eff=%+v", matchedC, effC)
+	}
+
+	// 2. Union with global allowlists + immutability check.
+	pol.AllowedVaults = []string{"GlobalVault"}
+	pol.AllowedEnvironments = []string{"global-env"}
+	pol.AllowedHosts = map[string][]string{"KEY_A": {"global.example.com"}}
+
+	effUnion, matchedUnion := pol.EffectivePolicy(repoA)
+	if matchedUnion != normA {
+		t.Fatalf("matchedUnion = %q, want %q", matchedUnion, normA)
+	}
+	if !effUnion.IsVaultAllowed("g", "GlobalVault") || !effUnion.IsVaultAllowed("a", "VaultA") {
+		t.Fatalf("expected union of global + workspace vaults, got %+v", effUnion.AllowedVaults)
+	}
+	if !effUnion.IsHostAllowed("KEY_A", "global.example.com") || !effUnion.IsHostAllowed("KEY_A", "api.a.example.com") {
+		t.Fatalf("expected union of global + workspace hosts for KEY_A, got %+v", effUnion.AllowedHosts)
+	}
+
+	// Mutating effective policy must never mutate base Policy.
+	effUnion.AllowedVaults[0] = "MUTATED"
+	effUnion.AllowedHosts["KEY_A"][0] = "mutated.example.com"
+	if pol.AllowedVaults[0] != "GlobalVault" || pol.AllowedHosts["KEY_A"][0] != "global.example.com" {
+		t.Fatalf("EffectivePolicy aliased base Policy slices/maps!")
+	}
+
+	// 3. SavePolicy / LoadPolicy round-trip preserves workspaces cleanly.
+	pPath := filepath.Join(t.TempDir(), "policy.json")
+	if err := SavePolicy(pPath, pol); err != nil {
+		t.Fatalf("SavePolicy with workspaces: %v", err)
+	}
+	reloaded, err := LoadPolicy(pPath)
+	if err != nil {
+		t.Fatalf("LoadPolicy with workspaces: %v", err)
+	}
+	if len(reloaded.Workspaces) != 3 {
+		t.Fatalf("expected 3 workspaces after round-trip, got %d", len(reloaded.Workspaces))
+	}
+
+	// 4. Backward compatibility: policy without workspaces loads cleanly & works identically.
+	legacyPath := filepath.Join(t.TempDir(), "legacy.json")
+	legacyJSON := `{"defaultAccount":"acct","allowedVaults":["Dev"],"allowedEnvironments":["dev-env"],"allowedHosts":{"K":["api.example.com"]}}`
+	if err := os.WriteFile(legacyPath, []byte(legacyJSON), 0o600); err != nil {
+		t.Fatalf("write legacy policy: %v", err)
+	}
+	legacyPol, err := LoadPolicy(legacyPath)
+	if err != nil {
+		t.Fatalf("LoadPolicy legacy: %v", err)
+	}
+	effLegacy, matchedLegacy := legacyPol.EffectivePolicy(repoA)
+	if matchedLegacy != "" || !effLegacy.IsVaultAllowed("v", "Dev") {
+		t.Fatalf("backward compatibility failed: matched=%q eff=%+v", matchedLegacy, effLegacy)
+	}
+
+	// 5. Malformed workspaces fails closed.
+	badWSPath := filepath.Join(t.TempDir(), "bad-ws.json")
+	if err := os.WriteFile(badWSPath, []byte(`{"allowedVaults":[],"workspaces":["not-an-object"]}`), 0o600); err != nil {
+		t.Fatalf("write bad-ws: %v", err)
+	}
+	if _, err := LoadPolicy(badWSPath); err == nil {
+		t.Fatalf("expected malformed workspaces array to fail closed")
+	}
+
+	emptyKeyWSPath := filepath.Join(t.TempDir(), "empty-key-ws.json")
+	if err := os.WriteFile(emptyKeyWSPath, []byte(`{"allowedVaults":[],"workspaces":{"   ":{"allowedVaults":["Dev"]}}}`), 0o600); err != nil {
+		t.Fatalf("write empty-key-ws: %v", err)
+	}
+	if _, err := LoadPolicy(emptyKeyWSPath); err == nil {
+		t.Fatalf("expected empty workspace key to fail closed")
+	}
+}
+
+func TestEnsureWorkspaceReusesCanonicalKey(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "MyProj")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	p := newEmptyPolicy()
+	k1, err := p.EnsureWorkspace(dir)
+	if err != nil {
+		t.Fatalf("EnsureWorkspace 1: %v", err)
+	}
+	// Passing with trailing slash or different case on Windows reuses the exact same key.
+	alt := dir + string(os.PathSeparator)
+	if runtime.GOOS == "windows" {
+		alt = strings.ToLower(alt)
+	}
+	k2, err := p.EnsureWorkspace(alt)
+	if err != nil {
+		t.Fatalf("EnsureWorkspace 2: %v", err)
+	}
+	if k1 != k2 || len(p.Workspaces) != 1 {
+		t.Fatalf("expected EnsureWorkspace to reuse key %q, got %q (map len %d)", k1, k2, len(p.Workspaces))
+	}
+}

@@ -9,9 +9,11 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -198,24 +200,150 @@ func (b *Broker) loadPolicy() (*policy.Policy, error) {
 	return pol, nil
 }
 
+// resolveEffectivePolicy loads policy.json, validates explicit projectDir / fallbackDir
+// against MCP host workspace roots when the client advertises roots, and returns the
+// effective policy (global ∪ longest canonical matching workspace).
+func (b *Broker) resolveEffectivePolicy(
+	ctx context.Context,
+	req *mcp.CallToolRequest,
+	explicitProjectDir string,
+	fallbackDir string,
+) (effective *policy.Policy, targetDir string, matchedWorkspace string, err error) {
+	basePol, err := b.loadPolicy()
+	if err != nil {
+		return nil, "", "", err
+	}
+
+	hostRoots := fetchHostWorkspaceRoots(ctx, req)
+
+	expProj := strings.TrimSpace(explicitProjectDir)
+	fbDir := strings.TrimSpace(fallbackDir)
+
+	if len(hostRoots) > 0 {
+		if expProj != "" && !isDirWithinAnyRoot(expProj, hostRoots) {
+			return nil, "", "", fmt.Errorf(
+				"project_dir %q is outside the MCP host's workspace roots (cross-workspace spoofing denied)",
+				expProj,
+			)
+		}
+		if fbDir != "" && !isDirWithinAnyRoot(fbDir, hostRoots) {
+			return nil, "", "", fmt.Errorf(
+				"dir %q is outside the MCP host's workspace roots (cross-workspace spoofing denied)",
+				fbDir,
+			)
+		}
+	}
+
+	switch {
+	case expProj != "":
+		targetDir = expProj
+	case fbDir != "":
+		targetDir = fbDir
+	default:
+		wd, wdErr := os.Getwd()
+		if wdErr == nil && strings.TrimSpace(wd) != "" {
+			if len(hostRoots) > 0 && !isDirWithinAnyRoot(wd, hostRoots) {
+				targetDir = hostRoots[0]
+			} else {
+				targetDir = wd
+			}
+		} else if len(hostRoots) > 0 {
+			targetDir = hostRoots[0]
+		}
+	}
+
+	effective, matchedWorkspace = basePol.EffectivePolicy(targetDir)
+	return effective, targetDir, matchedWorkspace, nil
+}
+
+func fetchHostWorkspaceRoots(ctx context.Context, req *mcp.CallToolRequest) []string {
+	if req == nil || req.Session == nil {
+		return nil
+	}
+	initParams := req.Session.InitializeParams()
+	if initParams == nil || initParams.Capabilities == nil || initParams.Capabilities.RootsV2 == nil {
+		return nil
+	}
+
+	rootsCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	res, err := req.Session.ListRoots(rootsCtx, &mcp.ListRootsParams{})
+	if err != nil || res == nil || len(res.Roots) == 0 {
+		return nil
+	}
+
+	roots := make([]string, 0, len(res.Roots))
+	for _, r := range res.Roots {
+		if r == nil {
+			continue
+		}
+		if p, ok := fileURIToLocalPath(r.URI); ok {
+			roots = append(roots, p)
+		}
+	}
+	return roots
+}
+
+func fileURIToLocalPath(rawURI string) (string, bool) {
+	u, err := url.Parse(strings.TrimSpace(rawURI))
+	if err != nil || !strings.EqualFold(u.Scheme, "file") {
+		return "", false
+	}
+	p := u.Path
+	if runtime.GOOS == "windows" {
+		if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
+			p = "//" + u.Host + p
+		} else if len(p) >= 3 && p[0] == '/' && p[2] == ':' && ((p[1] >= 'a' && p[1] <= 'z') || (p[1] >= 'A' && p[1] <= 'Z')) {
+			p = p[1:]
+		}
+		p = filepath.FromSlash(p)
+	} else {
+		if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
+			return "", false
+		}
+	}
+	norm, err := policy.NormalizeWorkspacePath(p)
+	if err != nil {
+		return "", false
+	}
+	return norm, true
+}
+
+func isDirWithinAnyRoot(dir string, roots []string) bool {
+	for _, root := range roots {
+		if ok, err := policy.IsPathWithinDir(dir, root); err == nil && ok {
+			return true
+		}
+	}
+	return false
+}
+
 // --- Tool 1: list_environments ---
 
-type ListEnvironmentsInput struct{}
+type ListEnvironmentsInput struct {
+	ProjectDir string `json:"project_dir,omitempty" jsonschema:"Optional project/workspace directory used to match per-workspace allowlists in local policy.json"`
+}
 
 type ListEnvironmentsOutput struct {
 	Environments []opclient.EnvironmentMetadata `json:"environments"`
 	Message      string                         `json:"message,omitempty"`
 }
 
-func (b *Broker) handleListEnvironments(ctx context.Context, _ *mcp.CallToolRequest, _ ListEnvironmentsInput) (*mcp.CallToolResult, ListEnvironmentsOutput, error) {
-	pol, err := b.loadPolicy()
+func (b *Broker) handleListEnvironments(ctx context.Context, req *mcp.CallToolRequest, input ListEnvironmentsInput) (*mcp.CallToolResult, ListEnvironmentsOutput, error) {
+	pol, targetDir, _, err := b.resolveEffectivePolicy(ctx, req, input.ProjectDir, "")
 	if err != nil {
 		return nil, ListEnvironmentsOutput{}, err
 	}
 	if len(pol.AllowedEnvironments) == 0 {
+		msg := "No 1Password Environments are allowlisted in policy.json (default-deny). Run `agy-1pass policy allow-env <env-id-or-name>`"
+		if targetDir != "" {
+			msg += fmt.Sprintf(" (or `agy-1pass policy --workspace %q allow-env <env-id-or-name>` for workspace-only access)", targetDir)
+		}
+		msg += " to approve an Environment."
 		return nil, ListEnvironmentsOutput{
 			Environments: []opclient.EnvironmentMetadata{},
-			Message:      "No 1Password Environments are allowlisted in policy.json (default-deny). Run `agy-1pass policy allow-env <env-id-or-name>` to approve an Environment.",
+			Message:      msg,
 		}, nil
 	}
 
@@ -242,6 +370,7 @@ func (b *Broker) handleListEnvironments(ctx context.Context, _ *mcp.CallToolRequ
 
 type ListEnvironmentSecretsInput struct {
 	Environment string `json:"environment" jsonschema:"Allowlisted 1Password Environment ID or name"`
+	ProjectDir  string `json:"project_dir,omitempty" jsonschema:"Optional project/workspace directory used to match per-workspace allowlists in local policy.json"`
 }
 
 type ListEnvironmentSecretsOutput struct {
@@ -250,13 +379,13 @@ type ListEnvironmentSecretsOutput struct {
 	Message     string                               `json:"message,omitempty"`
 }
 
-func (b *Broker) handleListEnvironmentSecrets(ctx context.Context, _ *mcp.CallToolRequest, input ListEnvironmentSecretsInput) (*mcp.CallToolResult, ListEnvironmentSecretsOutput, error) {
+func (b *Broker) handleListEnvironmentSecrets(ctx context.Context, req *mcp.CallToolRequest, input ListEnvironmentSecretsInput) (*mcp.CallToolResult, ListEnvironmentSecretsOutput, error) {
 	envRef := strings.TrimSpace(input.Environment)
 	if envRef == "" {
 		return nil, ListEnvironmentSecretsOutput{}, errors.New("environment is required")
 	}
 
-	pol, err := b.loadPolicy()
+	pol, _, _, err := b.resolveEffectivePolicy(ctx, req, input.ProjectDir, "")
 	if err != nil {
 		return nil, ListEnvironmentSecretsOutput{}, err
 	}
@@ -282,7 +411,7 @@ func (b *Broker) handleListEnvironmentSecrets(ctx context.Context, _ *mcp.CallTo
 func (b *Broker) verifyAllowedEnvironment(ctx context.Context, pol *policy.Policy, envRef string) (string, error) {
 	if len(pol.AllowedEnvironments) == 0 {
 		return "", fmt.Errorf(
-			"Environment %q is denied: no Environments are allowlisted in policy.json (default-deny). Run `agy-1pass policy allow-env %s` to approve it",
+			"Environment %q is denied: no Environments are allowlisted in policy.json (default-deny). Run `agy-1pass policy allow-env %s` (or with `--workspace <dir>`) to approve it",
 			envRef, envRef,
 		)
 	}
@@ -304,7 +433,7 @@ func (b *Broker) verifyAllowedEnvironment(ctx context.Context, pol *policy.Polic
 		}
 	}
 	return "", fmt.Errorf(
-		"Environment %q is not allowlisted in policy.json (default-deny). Run `agy-1pass policy allow-env %s` to approve it",
+		"Environment %q is not allowlisted in policy.json (default-deny). Run `agy-1pass policy allow-env %s` (or with `--workspace <dir>`) to approve it",
 		envRef, envRef,
 	)
 }
@@ -317,6 +446,7 @@ type SearchSecretsInput struct {
 	Domain        string `json:"domain,omitempty" jsonschema:"Optional website domain filter (e.g. github.com, api.openai.com)"`
 	IncludeFields bool   `json:"include_fields,omitempty" jsonschema:"If true, include stripped field metadata (id, title, section, field_type, op_ref) with all values, notes, and TOTP codes removed"`
 	Limit         int    `json:"limit,omitempty" jsonschema:"Maximum number of items to return (default 25, max 50)"`
+	ProjectDir    string `json:"project_dir,omitempty" jsonschema:"Optional project/workspace directory used to match per-workspace allowlists in local policy.json"`
 }
 
 type SearchSecretItem struct {
@@ -336,15 +466,20 @@ type SearchSecretsOutput struct {
 	Message string             `json:"message,omitempty"`
 }
 
-func (b *Broker) handleSearchSecrets(ctx context.Context, _ *mcp.CallToolRequest, input SearchSecretsInput) (*mcp.CallToolResult, SearchSecretsOutput, error) {
-	pol, err := b.loadPolicy()
+func (b *Broker) handleSearchSecrets(ctx context.Context, req *mcp.CallToolRequest, input SearchSecretsInput) (*mcp.CallToolResult, SearchSecretsOutput, error) {
+	pol, targetDir, _, err := b.resolveEffectivePolicy(ctx, req, input.ProjectDir, "")
 	if err != nil {
 		return nil, SearchSecretsOutput{}, err
 	}
 	if len(pol.AllowedVaults) == 0 {
+		msg := "No 1Password vaults are allowlisted in policy.json (default-deny). Run `agy-1pass policy allow-vault <vault-id-or-name>`"
+		if targetDir != "" {
+			msg += fmt.Sprintf(" (or `agy-1pass policy --workspace %q allow-vault <vault-id-or-name>` for workspace-only access)", targetDir)
+		}
+		msg += " to approve a vault."
 		return nil, SearchSecretsOutput{
 			Items:   []SearchSecretItem{},
-			Message: "No 1Password vaults are allowlisted in policy.json (default-deny). Run `agy-1pass policy allow-vault <vault-id-or-name>` to approve a vault.",
+			Message: msg,
 		}, nil
 	}
 
@@ -422,7 +557,8 @@ func (b *Broker) handleSearchSecrets(ctx context.Context, _ *mcp.CallToolRequest
 // --- Tool 4: find_login_hint ---
 
 type FindLoginHintInput struct {
-	Domain string `json:"domain" jsonschema:"Website domain or URL to search for Login hints (e.g. github.com)"`
+	Domain     string `json:"domain" jsonschema:"Website domain or URL to search for Login hints (e.g. github.com)"`
+	ProjectDir string `json:"project_dir,omitempty" jsonschema:"Optional project/workspace directory used to match per-workspace allowlists in local policy.json"`
 }
 
 type LoginHint struct {
@@ -436,20 +572,25 @@ type FindLoginHintOutput struct {
 	Message string      `json:"message,omitempty"`
 }
 
-func (b *Broker) handleFindLoginHint(ctx context.Context, _ *mcp.CallToolRequest, input FindLoginHintInput) (*mcp.CallToolResult, FindLoginHintOutput, error) {
+func (b *Broker) handleFindLoginHint(ctx context.Context, req *mcp.CallToolRequest, input FindLoginHintInput) (*mcp.CallToolResult, FindLoginHintOutput, error) {
 	domain := normalizeDomain(input.Domain)
 	if domain == "" {
 		return nil, FindLoginHintOutput{}, errors.New("domain is required")
 	}
 
-	pol, err := b.loadPolicy()
+	pol, targetDir, _, err := b.resolveEffectivePolicy(ctx, req, input.ProjectDir, "")
 	if err != nil {
 		return nil, FindLoginHintOutput{}, err
 	}
 	if len(pol.AllowedVaults) == 0 {
+		msg := "No 1Password vaults are allowlisted in policy.json (default-deny). Run `agy-1pass policy allow-vault <vault-id-or-name>`"
+		if targetDir != "" {
+			msg += fmt.Sprintf(" (or `agy-1pass policy --workspace %q allow-vault <vault-id-or-name>` for workspace-only access)", targetDir)
+		}
+		msg += " to approve a vault."
 		return nil, FindLoginHintOutput{
 			Hints:   []LoginHint{},
-			Message: "No 1Password vaults are allowlisted in policy.json (default-deny). Run `agy-1pass policy allow-vault <vault-id-or-name>` to approve a vault.",
+			Message: msg,
 		}, nil
 	}
 
@@ -518,31 +659,30 @@ type ManifestSecretStatus struct {
 }
 
 type InspectManifestOutput struct {
-	ProjectDir         string                 `json:"project_dir"`
-	ManifestFound      bool                   `json:"manifest_found"`
-	PolicyPath         string                 `json:"policy_path"`
-	DefaultAccountSet  bool                   `json:"default_account_set"`
-	Environment        string                 `json:"environment,omitempty"`
-	EnvironmentAllowed bool                   `json:"environment_allowed,omitempty"`
-	Secrets            []ManifestSecretStatus `json:"secrets"`
-	SuggestedCommands  []string               `json:"suggested_commands,omitempty"`
-	Message            string                 `json:"message,omitempty"`
+	ProjectDir                   string                 `json:"project_dir"`
+	ManifestFound                bool                   `json:"manifest_found"`
+	PolicyPath                   string                 `json:"policy_path"`
+	MatchedWorkspace             string                 `json:"matched_workspace,omitempty"`
+	DefaultAccountSet            bool                   `json:"default_account_set"`
+	EffectiveAllowedVaults       []string               `json:"effective_allowed_vaults"`
+	EffectiveAllowedEnvironments []string               `json:"effective_allowed_environments"`
+	EffectiveAllowedHostRules    map[string][]string    `json:"effective_allowed_host_rules"`
+	Environment                  string                 `json:"environment,omitempty"`
+	EnvironmentAllowed           bool                   `json:"environment_allowed,omitempty"`
+	Secrets                      []ManifestSecretStatus `json:"secrets"`
+	SuggestedCommands            []string               `json:"suggested_commands,omitempty"`
+	Message                      string                 `json:"message,omitempty"`
 }
 
-func (b *Broker) handleInspectManifest(_ context.Context, _ *mcp.CallToolRequest, input InspectManifestInput) (*mcp.CallToolResult, InspectManifestOutput, error) {
-	dir := strings.TrimSpace(input.ProjectDir)
-	if dir == "" {
-		var err error
-		dir, err = os.Getwd()
-		if err != nil {
-			return nil, InspectManifestOutput{}, fmt.Errorf("failed to resolve working directory: %w", err)
-		}
-	}
-
-	pol, err := b.loadPolicy()
+func (b *Broker) handleInspectManifest(ctx context.Context, req *mcp.CallToolRequest, input InspectManifestInput) (*mcp.CallToolResult, InspectManifestOutput, error) {
+	pol, dir, matchedWorkspace, err := b.resolveEffectivePolicy(ctx, req, input.ProjectDir, "")
 	if err != nil {
 		return nil, InspectManifestOutput{}, err
 	}
+	if dir == "" {
+		return nil, InspectManifestOutput{}, errors.New("failed to resolve project directory")
+	}
+
 	manifest, err := policy.LoadManifest(dir)
 	if err != nil {
 		return nil, InspectManifestOutput{}, fmt.Errorf("failed to load project manifest in %q: %w", dir, err)
@@ -550,12 +690,23 @@ func (b *Broker) handleInspectManifest(_ context.Context, _ *mcp.CallToolRequest
 
 	manifestFound := fileExists(filepath.Join(dir, "agy-1pass.json")) || fileExists(filepath.Join(dir, "agy-1pass.local.json"))
 
+	effVaults := append([]string{}, pol.AllowedVaults...)
+	effEnvs := append([]string{}, pol.AllowedEnvironments...)
+	effHosts := make(map[string][]string, len(pol.AllowedHosts))
+	for k, v := range pol.AllowedHosts {
+		effHosts[k] = append([]string{}, v...)
+	}
+
 	out := InspectManifestOutput{
-		ProjectDir:        dir,
-		ManifestFound:     manifestFound,
-		PolicyPath:        b.policyPath,
-		DefaultAccountSet: strings.TrimSpace(pol.DefaultAccount) != "" || strings.TrimSpace(os.Getenv(opclient.EnvAccountName)) != "",
-		Secrets:           make([]ManifestSecretStatus, 0, len(manifest.Secrets)),
+		ProjectDir:                   dir,
+		ManifestFound:                manifestFound,
+		PolicyPath:                   b.policyPath,
+		MatchedWorkspace:             matchedWorkspace,
+		DefaultAccountSet:            strings.TrimSpace(pol.DefaultAccount) != "" || strings.TrimSpace(os.Getenv(opclient.EnvAccountName)) != "",
+		EffectiveAllowedVaults:       effVaults,
+		EffectiveAllowedEnvironments: effEnvs,
+		EffectiveAllowedHostRules:    effHosts,
+		Secrets:                      make([]ManifestSecretStatus, 0, len(manifest.Secrets)),
 	}
 
 	seenCmds := make(map[string]struct{})
@@ -567,14 +718,19 @@ func (b *Broker) handleInspectManifest(_ context.Context, _ *mcp.CallToolRequest
 	}
 
 	if !out.DefaultAccountSet && strings.TrimSpace(os.Getenv(opclient.EnvServiceAccountToken)) == "" {
-		addCmd("agy-1pass policy set-account <account-name>")
+		addCmd("agy-1pass policy set-account")
+	}
+
+	wsFlag := ""
+	if strings.TrimSpace(dir) != "" {
+		wsFlag = fmt.Sprintf("--workspace %q ", dir)
 	}
 
 	if env := strings.TrimSpace(manifest.Environment); env != "" {
 		out.Environment = env
 		out.EnvironmentAllowed = pol.IsEnvironmentAllowed(env, env)
 		if !out.EnvironmentAllowed {
-			addCmd(fmt.Sprintf("agy-1pass policy allow-env %s", env))
+			addCmd(fmt.Sprintf("agy-1pass policy %sallow-env %s", wsFlag, env))
 		}
 	}
 
@@ -600,7 +756,7 @@ func (b *Broker) handleInspectManifest(_ context.Context, _ *mcp.CallToolRequest
 			status.Vault = parsed.Vault
 			status.VaultAllowed = pol.IsVaultAllowed(parsed.Vault, parsed.Vault)
 			if !status.VaultAllowed {
-				addCmd(fmt.Sprintf("agy-1pass policy allow-vault %s", parsed.Vault))
+				addCmd(fmt.Sprintf("agy-1pass policy %sallow-vault %s", wsFlag, parsed.Vault))
 			}
 		}
 
@@ -611,7 +767,7 @@ func (b *Broker) handleInspectManifest(_ context.Context, _ *mcp.CallToolRequest
 				Approved: approved,
 			})
 			if !approved {
-				addCmd(fmt.Sprintf("agy-1pass policy allow-host %s %s", alias, h))
+				addCmd(fmt.Sprintf("agy-1pass policy %sallow-host %s %s", wsFlag, alias, h))
 			}
 		}
 
@@ -652,7 +808,7 @@ type AuthenticatedHTTPOutput struct {
 	Truncated  bool              `json:"truncated,omitempty"`
 }
 
-func (b *Broker) handleAuthenticatedHTTP(ctx context.Context, _ *mcp.CallToolRequest, input AuthenticatedHTTPInput) (*mcp.CallToolResult, AuthenticatedHTTPOutput, error) {
+func (b *Broker) handleAuthenticatedHTTP(ctx context.Context, req *mcp.CallToolRequest, input AuthenticatedHTTPInput) (*mcp.CallToolResult, AuthenticatedHTTPOutput, error) {
 	method := strings.ToUpper(strings.TrimSpace(input.Method))
 	if method == "" {
 		return nil, AuthenticatedHTTPOutput{}, errors.New("method is required")
@@ -664,11 +820,11 @@ func (b *Broker) handleAuthenticatedHTTP(ctx context.Context, _ *mcp.CallToolReq
 		return nil, AuthenticatedHTTPOutput{}, errors.New("authenticated_http requires at least one {{ALIAS}} or {{op://...}} secret placeholder in request headers; it cannot be used as a general unauthenticated HTTP proxy")
 	}
 
-	pol, err := b.loadPolicy()
+	pol, targetDir, _, err := b.resolveEffectivePolicy(ctx, req, input.ProjectDir, "")
 	if err != nil {
 		return nil, AuthenticatedHTTPOutput{}, err
 	}
-	manifest, err := loadOptionalManifest(input.ProjectDir)
+	manifest, err := loadOptionalManifest(targetDir)
 	if err != nil {
 		return nil, AuthenticatedHTTPOutput{}, err
 	}
@@ -752,7 +908,7 @@ type RunWithSecretsOutput struct {
 	Truncated bool   `json:"truncated,omitempty"`
 }
 
-func (b *Broker) handleRunWithSecrets(ctx context.Context, _ *mcp.CallToolRequest, input RunWithSecretsInput) (*mcp.CallToolResult, RunWithSecretsOutput, error) {
+func (b *Broker) handleRunWithSecrets(ctx context.Context, req *mcp.CallToolRequest, input RunWithSecretsInput) (*mcp.CallToolResult, RunWithSecretsOutput, error) {
 	// Require at least one non-empty secret or Environment so run_with_secrets
 	// cannot be abused to run arbitrary host commands outside the agent sandbox.
 	envRef := strings.TrimSpace(input.Environment)
@@ -771,14 +927,9 @@ func (b *Broker) handleRunWithSecrets(ctx context.Context, _ *mcp.CallToolReques
 		return nil, RunWithSecretsOutput{}, err
 	}
 
-	pol, err := b.loadPolicy()
+	pol, manifestDir, _, err := b.resolveEffectivePolicy(ctx, req, input.ProjectDir, input.Dir)
 	if err != nil {
 		return nil, RunWithSecretsOutput{}, err
-	}
-
-	manifestDir := strings.TrimSpace(input.ProjectDir)
-	if manifestDir == "" {
-		manifestDir = strings.TrimSpace(input.Dir)
 	}
 	manifest, err := loadOptionalManifest(manifestDir)
 	if err != nil {

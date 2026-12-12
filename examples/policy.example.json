@@ -1,14 +1,21 @@
 {
   "defaultAccount": "my.1password.com",
-  "allowedVaults": [
-    "Dev"
-  ],
-  "allowedEnvironments": [
-    "my-app-dev"
-  ],
-  "allowedHosts": {
-    "OPENAI_API_KEY": [
-      "api.openai.com"
-    ]
+  "allowedVaults": [],
+  "allowedEnvironments": [],
+  "allowedHosts": {},
+  "workspaces": {
+    "/path/to/my-app": {
+      "allowedVaults": [
+        "Dev"
+      ],
+      "allowedEnvironments": [
+        "my-app-dev"
+      ],
+      "allowedHosts": {
+        "OPENAI_API_KEY": [
+          "api.openai.com"
+        ]
+      }
+    }
   }
 }

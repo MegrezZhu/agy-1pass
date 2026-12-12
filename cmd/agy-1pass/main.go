@@ -93,9 +93,8 @@ func runWithDeps(args []string, stdin io.Reader, stdout, stderr io.Writer, deps 
 		return 0
 	}
 
-	// Extract optional global --policy <path> flag from anywhere before subcommand dispatch
-	// (subcommand-local --policy is also supported inside policy/doctor).
-	explicitPolicy, rest, err := extractPolicyFlag(args)
+	// Extract optional global --policy <path> and --workspace <dir> flags from anywhere before dispatch.
+	explicitPolicy, workspaceDir, rest, err := extractGlobalFlags(args)
 	if err != nil {
 		fmt.Fprintf(stderr, "agy-1pass error: %v\n", err)
 		return 2
@@ -107,6 +106,10 @@ func runWithDeps(args []string, stdin io.Reader, stdout, stderr io.Writer, deps 
 
 	switch rest[0] {
 	case "mcp":
+		if workspaceDir != "" {
+			fmt.Fprintln(stderr, "agy-1pass mcp error: --workspace is not supported on mcp (workspaces are matched dynamically per tool call from policy.json)")
+			return 2
+		}
 		if err := runMCP(explicitPolicy, stderr); err != nil {
 			fmt.Fprintf(stderr, "agy-1pass mcp error: %v\n", err)
 			return 1
@@ -114,7 +117,7 @@ func runWithDeps(args []string, stdin io.Reader, stdout, stderr io.Writer, deps 
 		return 0
 
 	case "policy":
-		if err := runPolicy(rest[1:], explicitPolicy, stdin, stdout, stderr, deps); err != nil {
+		if err := runPolicy(rest[1:], explicitPolicy, workspaceDir, stdin, stdout, stderr, deps); err != nil {
 			fmt.Fprintf(stderr, "agy-1pass policy error: %v\n", err)
 			return 1
 		}
@@ -125,7 +128,7 @@ func runWithDeps(args []string, stdin io.Reader, stdout, stderr io.Writer, deps 
 			fmt.Fprintf(stderr, "agy-1pass doctor error: unexpected argument %q\n", rest[1])
 			return 2
 		}
-		if err := runDoctor(explicitPolicy, stdout); err != nil {
+		if err := runDoctor(explicitPolicy, workspaceDir, stdout); err != nil {
 			fmt.Fprintf(stderr, "agy-1pass doctor error: %v\n", err)
 			return 1
 		}
@@ -146,7 +149,7 @@ func runWithDeps(args []string, stdin io.Reader, stdout, stderr io.Writer, deps 
 	}
 }
 
-func extractPolicyFlag(args []string) (explicitPolicy string, remaining []string, err error) {
+func extractGlobalFlags(args []string) (explicitPolicy string, workspaceDir string, remaining []string, err error) {
 	remaining = make([]string, 0, len(args))
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
@@ -156,7 +159,7 @@ func extractPolicyFlag(args []string) (explicitPolicy string, remaining []string
 		}
 		if arg == "--policy" {
 			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
-				return "", nil, errors.New("--policy requires a file path argument")
+				return "", "", nil, errors.New("--policy requires a file path argument")
 			}
 			explicitPolicy = strings.TrimSpace(args[i+1])
 			i++
@@ -165,14 +168,30 @@ func extractPolicyFlag(args []string) (explicitPolicy string, remaining []string
 		if strings.HasPrefix(arg, "--policy=") {
 			val := strings.TrimSpace(strings.TrimPrefix(arg, "--policy="))
 			if val == "" {
-				return "", nil, errors.New("--policy requires a non-empty file path")
+				return "", "", nil, errors.New("--policy requires a non-empty file path")
 			}
 			explicitPolicy = val
 			continue
 		}
+		if arg == "--workspace" {
+			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
+				return "", "", nil, errors.New("--workspace requires a directory path argument")
+			}
+			workspaceDir = strings.TrimSpace(args[i+1])
+			i++
+			continue
+		}
+		if strings.HasPrefix(arg, "--workspace=") {
+			val := strings.TrimSpace(strings.TrimPrefix(arg, "--workspace="))
+			if val == "" {
+				return "", "", nil, errors.New("--workspace requires a non-empty directory path")
+			}
+			workspaceDir = val
+			continue
+		}
 		remaining = append(remaining, arg)
 	}
-	return explicitPolicy, remaining, nil
+	return explicitPolicy, workspaceDir, remaining, nil
 }
 
 func runMCP(explicitPolicy string, stderr io.Writer) error {
@@ -208,7 +227,7 @@ func runMCP(explicitPolicy string, stderr io.Writer) error {
 	return nil
 }
 
-func runPolicy(args []string, explicitPolicy string, stdin io.Reader, stdout, stderr io.Writer, deps cliDeps) error {
+func runPolicy(args []string, explicitPolicy, workspaceDir string, stdin io.Reader, stdout, stderr io.Writer, deps cliDeps) error {
 	if len(args) == 0 {
 		printPolicyUsage(stderr)
 		return errors.New("missing policy subcommand")
@@ -223,18 +242,38 @@ func runPolicy(args []string, explicitPolicy string, stdin io.Reader, stdout, st
 			return err
 		}
 		exists := fileExists(policyPath)
-		data, err := json.MarshalIndent(pol, "", "  ")
-		if err != nil {
-			return err
-		}
 		status := "present"
 		if !exists {
 			status = "not initialized (default-deny)"
+		}
+		if workspaceDir != "" {
+			normWS, err := policy.NormalizeWorkspacePath(workspaceDir)
+			if err != nil {
+				return err
+			}
+			eff, matched := pol.EffectivePolicy(normWS)
+			data, err := json.MarshalIndent(eff, "", "  ")
+			if err != nil {
+				return err
+			}
+			matchLabel := matched
+			if matchLabel == "" {
+				matchLabel = "(none - global allowlists only)"
+			}
+			fmt.Fprintf(stdout, "Policy path: %s (%s; source: %s)\nWorkspace:   %s (matched: %s)\nEffective policy:\n%s\n", policyPath, status, policySource, normWS, matchLabel, string(data))
+			return nil
+		}
+		data, err := json.MarshalIndent(pol, "", "  ")
+		if err != nil {
+			return err
 		}
 		fmt.Fprintf(stdout, "Policy path: %s (%s; source: %s)\n%s\n", policyPath, status, policySource, string(data))
 		return nil
 
 	case "init":
+		if workspaceDir != "" {
+			return errors.New("--workspace is not supported on init: policy.json is initialized once globally (add per-workspace allowlists with allow-vault, allow-env, or allow-host)")
+		}
 		if fileExists(policyPath) {
 			if _, err := policy.LoadPolicy(policyPath); err != nil {
 				return fmt.Errorf("policy file already exists at %q but is invalid: %w", policyPath, err)
@@ -254,11 +293,14 @@ func runPolicy(args []string, explicitPolicy string, stdin io.Reader, stdout, st
 		return nil
 
 	case "set-account":
+		if workspaceDir != "" {
+			return errors.New("--workspace is not supported on set-account: defaultAccount is global across the policy file")
+		}
 		return runPolicySetAccount(args[1:], policyPath, stdin, stdout, stderr, deps)
 
 	case "allow-vault":
 		if len(args) != 2 || strings.TrimSpace(args[1]) == "" {
-			return errors.New("usage: agy-1pass policy allow-vault <vault-id-or-name>")
+			return errors.New("usage: agy-1pass policy [--workspace <dir>] allow-vault <vault-id-or-name>")
 		}
 		vault := strings.TrimSpace(args[1])
 		if vault == "*" {
@@ -267,6 +309,20 @@ func runPolicy(args []string, explicitPolicy string, stdin io.Reader, stdout, st
 		pol, err := policy.LoadPolicy(policyPath)
 		if err != nil {
 			return err
+		}
+		if workspaceDir != "" {
+			wsKey, err := pol.EnsureWorkspace(workspaceDir)
+			if err != nil {
+				return err
+			}
+			ws := pol.Workspaces[wsKey]
+			ws.AllowedVaults = appendUnique(ws.AllowedVaults, vault)
+			pol.Workspaces[wsKey] = ws
+			if err := policy.SavePolicy(policyPath, pol); err != nil {
+				return err
+			}
+			fmt.Fprintf(stdout, "Allowlisted vault %q for workspace %q in %s\n", vault, wsKey, policyPath)
+			return nil
 		}
 		pol.AllowedVaults = appendUnique(pol.AllowedVaults, vault)
 		if err := policy.SavePolicy(policyPath, pol); err != nil {
@@ -277,7 +333,7 @@ func runPolicy(args []string, explicitPolicy string, stdin io.Reader, stdout, st
 
 	case "allow-env":
 		if len(args) != 2 || strings.TrimSpace(args[1]) == "" {
-			return errors.New("usage: agy-1pass policy allow-env <env-id-or-name>")
+			return errors.New("usage: agy-1pass policy [--workspace <dir>] allow-env <env-id-or-name>")
 		}
 		env := strings.TrimSpace(args[1])
 		if env == "*" {
@@ -286,6 +342,20 @@ func runPolicy(args []string, explicitPolicy string, stdin io.Reader, stdout, st
 		pol, err := policy.LoadPolicy(policyPath)
 		if err != nil {
 			return err
+		}
+		if workspaceDir != "" {
+			wsKey, err := pol.EnsureWorkspace(workspaceDir)
+			if err != nil {
+				return err
+			}
+			ws := pol.Workspaces[wsKey]
+			ws.AllowedEnvironments = appendUnique(ws.AllowedEnvironments, env)
+			pol.Workspaces[wsKey] = ws
+			if err := policy.SavePolicy(policyPath, pol); err != nil {
+				return err
+			}
+			fmt.Fprintf(stdout, "Allowlisted Environment %q for workspace %q in %s\n", env, wsKey, policyPath)
+			return nil
 		}
 		pol.AllowedEnvironments = appendUnique(pol.AllowedEnvironments, env)
 		if err := policy.SavePolicy(policyPath, pol); err != nil {
@@ -296,7 +366,7 @@ func runPolicy(args []string, explicitPolicy string, stdin io.Reader, stdout, st
 
 	case "allow-host":
 		if len(args) != 3 || strings.TrimSpace(args[1]) == "" || strings.TrimSpace(args[2]) == "" {
-			return errors.New("usage: agy-1pass policy allow-host <alias-or-ref> <hostname>")
+			return errors.New("usage: agy-1pass policy [--workspace <dir>] allow-host <alias-or-ref> <hostname>")
 		}
 		key := strings.TrimSpace(args[1])
 		if strings.HasPrefix(key, "op://") {
@@ -311,6 +381,23 @@ func runPolicy(args []string, explicitPolicy string, stdin io.Reader, stdout, st
 		pol, err := policy.LoadPolicy(policyPath)
 		if err != nil {
 			return err
+		}
+		if workspaceDir != "" {
+			wsKey, err := pol.EnsureWorkspace(workspaceDir)
+			if err != nil {
+				return err
+			}
+			ws := pol.Workspaces[wsKey]
+			if ws.AllowedHosts == nil {
+				ws.AllowedHosts = make(map[string][]string)
+			}
+			ws.AllowedHosts[key] = appendUniqueFold(ws.AllowedHosts[key], hostPat)
+			pol.Workspaces[wsKey] = ws
+			if err := policy.SavePolicy(policyPath, pol); err != nil {
+				return err
+			}
+			fmt.Fprintf(stdout, "Allowlisted host %q for %q in workspace %q (%s)\n", hostPat, key, wsKey, policyPath)
+			return nil
 		}
 		if pol.AllowedHosts == nil {
 			pol.AllowedHosts = make(map[string][]string)
@@ -549,7 +636,7 @@ func validateDesktopAccountInSubprocess(ctx context.Context, account string) err
 	return nil
 }
 
-func runDoctor(explicitPolicy string, stdout io.Writer) error {
+func runDoctor(explicitPolicy, workspaceDir string, stdout io.Writer) error {
 	fmt.Fprintf(stdout, "agy-1pass doctor (read-only)\n")
 	fmt.Fprintf(stdout, "----------------------------\n")
 	fmt.Fprintf(stdout, "Version:      %s\n", version)
@@ -610,6 +697,34 @@ func runDoctor(explicitPolicy string, stdout io.Writer) error {
 			for _, k := range keys {
 				fmt.Fprintf(stdout, "  - %s -> %s\n", k, strings.Join(pol.AllowedHosts[k], ", "))
 			}
+		}
+		fmt.Fprintf(stdout, "Workspaces:   %d configured\n", len(pol.Workspaces))
+		if len(pol.Workspaces) > 0 {
+			wsKeys := make([]string, 0, len(pol.Workspaces))
+			for k := range pol.Workspaces {
+				wsKeys = append(wsKeys, k)
+			}
+			sort.Strings(wsKeys)
+			for _, k := range wsKeys {
+				ws := pol.Workspaces[k]
+				fmt.Fprintf(stdout, "  - %s (vaults=%d, envs=%d, hosts=%d)\n", k, len(ws.AllowedVaults), len(ws.AllowedEnvironments), len(ws.AllowedHosts))
+			}
+		}
+
+		if workspaceDir != "" {
+			normWS, normErr := policy.NormalizeWorkspacePath(workspaceDir)
+			if normErr != nil {
+				return normErr
+			}
+			eff, matched := pol.EffectivePolicy(normWS)
+			matchLabel := matched
+			if matchLabel == "" {
+				matchLabel = "(none - global allowlists only)"
+			}
+			fmt.Fprintf(stdout, "Target WS:    %s (matched: %s)\n", normWS, matchLabel)
+			fmt.Fprintf(stdout, "Eff vaults (%d): %s\n", len(eff.AllowedVaults), formatList(eff.AllowedVaults))
+			fmt.Fprintf(stdout, "Eff envs (%d):   %s\n", len(eff.AllowedEnvironments), formatList(eff.AllowedEnvironments))
+			fmt.Fprintf(stdout, "Eff hosts:    %d binding(s)\n", len(eff.AllowedHosts))
 		}
 	}
 
@@ -708,7 +823,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintf(w, `agy-1pass %s - Secretless 1Password broker & PreToolUse guardrail for Antigravity
 
 Usage:
-  agy-1pass [--policy <path>] <command> [args]
+  agy-1pass [--policy <path>] [--workspace <dir>] <command> [args]
 
 Commands:
   mcp                         Start the stdio MCP secretless broker server (logs to stderr)
@@ -719,17 +834,18 @@ Commands:
 
 Global Flags:
   --policy <path>             Override policy.json path (highest precedence over PLUGIN_DATA and auto-detect)
+  --workspace <dir>           Scope policy allow/show or doctor effective view to a workspace directory
 `, version)
 }
 
 func printPolicyUsage(w io.Writer) {
 	fmt.Fprintf(w, `Usage:
-  agy-1pass policy [--policy <path>] show
+  agy-1pass policy [--policy <path>] [--workspace <dir>] show
   agy-1pass policy [--policy <path>] init
   agy-1pass policy [--policy <path>] set-account [--detect]
   agy-1pass policy [--policy <path>] set-account [--no-verify] <account-name-or-id>
-  agy-1pass policy [--policy <path>] allow-vault <vault-id-or-name>
-  agy-1pass policy [--policy <path>] allow-env <env-id-or-name>
-  agy-1pass policy [--policy <path>] allow-host <alias-or-ref> <hostname>
+  agy-1pass policy [--policy <path>] [--workspace <dir>] allow-vault <vault-id-or-name>
+  agy-1pass policy [--policy <path>] [--workspace <dir>] allow-env <env-id-or-name>
+  agy-1pass policy [--policy <path>] [--workspace <dir>] allow-host <alias-or-ref> <hostname>
 `)
 }
