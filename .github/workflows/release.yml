@@ -107,7 +107,8 @@ jobs:
           mkdir -p "${STAGE_DIR}/plugin/assets" \
                    "${STAGE_DIR}/plugin/rules" \
                    "${STAGE_DIR}/plugin/skills/1password-environments" \
-                   "${STAGE_DIR}/plugin/skills/1password-secrets"
+                   "${STAGE_DIR}/plugin/skills/1password-secrets" \
+                   "${STAGE_DIR}/plugin/skills/1password-ssh-git"
 
           go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" \
             -o "${STAGE_DIR}/agy-1pass${BIN_EXT}" ./cmd/agy-1pass
@@ -121,6 +122,7 @@ jobs:
           cp rules/AGENTS.md "${STAGE_DIR}/plugin/rules/"
           cp skills/1password-environments/SKILL.md "${STAGE_DIR}/plugin/skills/1password-environments/"
           cp skills/1password-secrets/SKILL.md "${STAGE_DIR}/plugin/skills/1password-secrets/"
+          cp skills/1password-ssh-git/SKILL.md "${STAGE_DIR}/plugin/skills/1password-ssh-git/"
 
       - name: Package Unix tar.gz archive
         if: matrix.archive == 'tar.gz'
@@ -182,13 +184,15 @@ jobs:
           mkdir -p "${PLUGIN_STAGE}/assets" \
                    "${PLUGIN_STAGE}/rules" \
                    "${PLUGIN_STAGE}/skills/1password-environments" \
-                   "${PLUGIN_STAGE}/skills/1password-secrets"
+                   "${PLUGIN_STAGE}/skills/1password-secrets" \
+                   "${PLUGIN_STAGE}/skills/1password-ssh-git"
 
           cp plugin.json mcp_config.json hooks.json README.md "${PLUGIN_STAGE}/"
           cp assets/logo.svg "${PLUGIN_STAGE}/assets/"
           cp rules/AGENTS.md "${PLUGIN_STAGE}/rules/"
           cp skills/1password-environments/SKILL.md "${PLUGIN_STAGE}/skills/1password-environments/"
           cp skills/1password-secrets/SKILL.md "${PLUGIN_STAGE}/skills/1password-secrets/"
+          cp skills/1password-ssh-git/SKILL.md "${PLUGIN_STAGE}/skills/1password-ssh-git/"
 
           tar -C dist/plugin-stage -czf "dist/release/agy-1pass-plugin_${RELEASE_TAG}.tar.gz" agy-1pass
           (cd dist/plugin-stage && zip -rq "../release/agy-1pass-plugin_${RELEASE_TAG}.zip" agy-1pass)

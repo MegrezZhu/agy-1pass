@@ -1,7 +1,7 @@
 {
   "name": "agy-1pass",
   "displayName": "1Password for Antigravity",
-  "description": "Secretless 1Password integration for Antigravity combining official 1Password Environments MCP with a local Go credential broker, multi-encoding output scrubber, and PreToolUse leak-guardrail hook.",
+  "description": "Secretless 1Password plugin for Antigravity: Environments MCP, local API/env credential broker, headless Git SSH signing, and leak guardrails.",
   "version": "0.1.0",
   "logo": "assets/logo.svg",
   "license": "MIT",
@@ -11,11 +11,13 @@
     "security",
     "environments",
     "credentials",
-    "mcp"
+    "mcp",
+    "ssh",
+    "git-signing"
   ],
   "suggestedPrompts": [
-    "List my allowlisted 1Password Environments and show the secret names configured for this project",
-    "Make an authenticated API call using a secret alias declared in agy-1pass.json",
-    "Run agy-1pass doctor and guide me through configuring my local policy.json allowlist"
+    "Run a 1Password setup check for this workspace using inspect_manifest and list available secrets or Environments.",
+    "Help me wire up agy-1pass.json for this project and run an API call or command with 1Password secrets without creating a .env file.",
+    "Help me set up headless 1Password SSH key Git push and commit signing for this repository using agy-1pass."
   ]
 }

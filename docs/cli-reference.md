@@ -1,0 +1,80 @@
+# CLI, MCP Tools & Maintainer Reference
+
+## `agy-1pass` CLI Reference
+
+`--policy <path>` (overrides policy path) and `--workspace <dir>` (scopes `policy` allow/show and `doctor` to a workspace) can be passed before or after supported subcommands.
+
+| Command | Purpose |
+| :--- | :--- |
+| `agy-1pass mcp [--policy <path>]` | Start the `agy-1pass_broker` stdio MCP server (logs strictly to `stderr`). |
+| `agy-1pass hook` | Run the Antigravity `PreToolUse` guardrail hook (reads camelCase JSON on `stdin`, writes `{"decision":"allow"\|"deny"\|"force_ask",...}` on `stdout`; zero SDK imports). |
+| `agy-1pass auth [--policy <path>] set-service-account [--stdin] [--no-verify]` | Store a 1Password Service Account token encrypted with AES-256-GCM (`service-account.enc`) + OS keyring key (reads hidden TTY prompt or `--stdin`; strictly rejects positional args). |
+| `agy-1pass auth [--policy <path>] clear-service-account` | Idempotently remove the OS keyring key and `service-account.enc`. |
+| `agy-1pass auth [--policy <path>] status` | Display `authMode`, effective backend, and Service Account configuration status (never prints token values or prefixes). |
+| `agy-1pass policy [--policy <path>] init` | Create an empty default-deny `policy.json` if missing (`--workspace` not allowed). |
+| `agy-1pass policy [--policy <path>] set-auth-mode <auto\|service-account\|desktop\|desktop-first>` | Set policy-file-global `authMode` (`--workspace` not allowed). |
+| `agy-1pass policy [--policy <path>] set-account [--detect]` | Interactively auto-detect and verify your global 1Password Desktop Account ID via `1password-mcp` (or `op account list --format json` fallback). `--workspace` and `--no-verify` are not allowed. |
+| `agy-1pass policy [--policy <path>] set-account <name-or-id> [--no-verify]` | Validate and set a specific global `defaultAccount` (automatic ASCII `'` ↔ Unicode `’` retry on `Account not found`; `--no-verify` skips live verification; `--workspace` not allowed). |
+| `agy-1pass policy [--policy <path>] [--workspace <dir>] allow-vault <id-or-name>` | Add a vault ID or name to global or workspace `allowedVaults`. |
+| `agy-1pass policy [--policy <path>] [--workspace <dir>] allow-env <id-or-name>` | Add an Environment ID or name to global or workspace `allowedEnvironments`. |
+| `agy-1pass policy [--policy <path>] [--workspace <dir>] allow-host <alias-or-ref> <hostname>` | Approve an exact hostname or strict single-level `*.example.com` pattern (rejects `*` and `*.com`) for an alias or `op://` ref. |
+| `agy-1pass policy [--policy <path>] [--workspace <dir>] show` | Display the active policy path, `authMode`, global allowlists, and configured workspaces (or effective merged policy for `--workspace`). Never prints secret values. |
+| `agy-1pass ssh [--policy <path>] [--workspace <dir>] list` | List cached (or auto-refreshed) non-secret SSH public keys (`ItemTitle`, `VaultTitle`, `Fingerprint`, `PublicKey`) filtered by effective policy. |
+| `agy-1pass ssh [--policy <path>] [--workspace <dir>] refresh` | Refresh non-secret `ssh-pubkey-cache.json` from allowlisted vaults (never writes private keys to disk). |
+| `agy-1pass git-ssh <ssh-args...>` | Git `core.sshCommand` wrapper: forwards to native `ssh` in `desktop` mode, or runs an ephemeral per-invocation lazy SSH agent in `service-account` mode. |
+| `agy-1pass -Y ...` / `agy-1pass git-sign -Y ...` | Git `gpg.ssh.program` wrapper: delegates to `op-ssh-sign` in `desktop` mode; in `service-account` mode, uses the ephemeral lazy SSH agent for `-Y sign` and forwards non-signing `-Y` calls (`verify`, `find-principals`, `check-novalidate`) straight to `ssh-keygen` (0 API calls). |
+| `agy-1pass doctor [--policy <path>] [--workspace <dir>]` | Read-only health check (OS/arch, Go version, `1password-mcp`, native SDK IPC library, `authMode`/effective backend/Service Account status, active policy path + resolution source, workspace count / matched workspace). |
+| `agy-1pass version` | Print `agy-1pass` version string. |
+
+## MCP Tool Reference
+
+### `agy-1pass_broker` (Local Go Broker — 7 Eager Tools, Zero Raw-Secret Tools)
+
+All 7 tools accept an optional `project_dir` string for per-workspace policy scoping (validated against host MCP `roots` when advertised).
+
+| Tool | Parameters | Behavior & Limits |
+| :--- | :--- | :--- |
+| **`inspect_manifest`** | `project_dir?` | Reads `agy-1pass.json` + optional gitignored `agy-1pass.local.json`; reports `matched_workspace`, `auth_mode`, `effective_auth_backend`, `service_account_configured` (bool only), declared aliases/hosts, and policy approval status. |
+| **`list_environments`** | `project_dir?` | Lists only Environments allowlisted in the effective policy. |
+| **`list_environment_secrets`** | `environment`, `project_dir?` | Lists secret variable **names only** (`reveal=false`) for an allowlisted Environment. |
+| **`search_secrets`** | `query?`, `category?`, `domain?`, `include_fields?`, `limit?` (default `25`, max `50`), `project_dir?` | Searches allowlisted vaults and returns metadata only (`vault_id`, `vault_title`, `item_id`, `title`, `category`, `tags`, `websites`, `op_ref_prefix`, and optional stripped field labels/types/`op_ref`). All values, notes, and TOTP codes are stripped in-process. |
+| **`find_login_hint`** | `domain`, `project_dir?` | Searches allowlisted vaults for matching `Login` items and returns **only** `{vault_title, item_title, url}` for human pause-and-resume web login. |
+| **`authenticated_http`** | `method`, `url`, `headers`, `body?`, `project_dir?`, `timeout_seconds?` (default `30`, max `120`) | Requires **≥ 1 non-empty `{{ALIAS}}` or `{{op://...}}` placeholder** in non-`Host` headers. HTTPS-only, `Proxy: nil`, rejects URL credentials/placeholders and `Host` overrides, enforces out-of-workspace host allowlists, DNS-pinned SSRF protection, disabled redirects, 256 KiB response cap (`truncated`), and multi-encoding response/header/error scrubbing. |
+| **`run_with_secrets`** | `command` (argv `[]string`), `dir?`, `secrets?` (`[]string`), `environment?`, `project_dir?`, `timeout_seconds?` (default `60`, max `300`) | Requires **≥ 1 non-empty secret or `environment`**. `secrets` supports 4 formats: `ALIAS`, `op://...`, `NAME=ALIAS`, `NAME=op://...`. Direct `exec.CommandContext` (no shell wrapper), blocks env-dumpers, strips inherited parent `OP_*` auth vars, injects secrets in memory, caps stdout/stderr at 256 KiB each, and scrubs outputs across encodings. |
+
+### `agy-1pass_1password` (Official `1password-mcp`)
+
+| Platform | Exposed Tools | Notes |
+| :--- | :--- | :--- |
+| **Windows** | **6 tools**: `authenticate`, `list_environments`, `list_secrets`, `create_environment`, `rename_environment`, `append_secrets` | Call `authenticate` first to obtain camelCase **`accountId`**, which is required on all 5 post-auth tools. Local `.env` FIFO mount tools are not exposed on Windows (use `agy-1pass_broker` `run_with_secrets` instead). |
+| **macOS, Linux, WSL** | **8 tools**: all 6 above **plus** `create_local_env_file`, `list_local_env_files` | Adds in-memory UNIX FIFO `.env` mounts (max 25 enabled mounts/device). Never read mounted `.env` files with agent tools. |
+
+## Project Manifest Schema (`agy-1pass.json`)
+
+Commit a non-secret `agy-1pass.json` at the repo root (optional personal overrides go in gitignored `agy-1pass.local.json`, see [`examples/agy-1pass.example.json`](../examples/agy-1pass.example.json)):
+
+```json
+{
+  "environment": "<optional-env-id>",
+  "secrets": {
+    "OPENAI_API_KEY": {
+      "ref": "op://<vault_id>/<item_id>/credential",
+      "allowedHosts": ["api.openai.com"]
+    }
+  }
+}
+```
+
+`allowedHosts` inside `agy-1pass.json` is informational only; egress is authorized exclusively by your out-of-workspace `policy.json` (see [`examples/policy.example.json`](../examples/policy.example.json)).
+
+## Maintainer CI & Cutting a Release
+
+- **CI ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)):** Runs on pushes and pull requests to `main` across Linux (`CGO_ENABLED=1`, `go vet ./...`, `go test -race -count=1 ./...`) and Windows (`CGO_ENABLED=0`, `go vet ./...`, `go test -count=1 ./...`), plus a `validate-plugin` job verifying all JSON/example files (valid JSON, strict UTF-8 without BOM), `assets/logo.svg` XML, `rules/AGENTS.md` (no YAML frontmatter, < 24 KiB), and all `skills/*/SKILL.md` frontmatter. Push CI intentionally skips macOS runners to conserve free-tier minutes.
+- **Release ([`.github/workflows/release.yml`](../.github/workflows/release.yml)):** Free native GitHub Actions workflow using only the built-in `GITHUB_TOKEN` (no extra secrets required). Trigger a release by pushing a semver tag:
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+The release workflow natively builds all 5 targets (`linux/amd64` and `linux/arm64` via `gcc-aarch64-linux-gnu` with `CGO_ENABLED=1`, `darwin/arm64` and `darwin/amd64` on `macos-latest` with `CGO_ENABLED=1`, and `windows/amd64` with `CGO_ENABLED=0`), injects the tag version into `main.version` via `-ldflags`, packages each platform archive (`agy-1pass` binary + 9-file thin `plugin/` bundle) alongside standalone `agy-1pass-plugin_<tag>.{tar.gz,zip}` bundles, generates deterministic SHA-256 `checksums.txt`, and publishes a GitHub Release with auto-generated notes.

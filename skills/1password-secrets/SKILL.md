@@ -15,9 +15,9 @@ Use `agy-1pass_broker` whenever a task needs credentials for an external API cal
 
 **Workspace scoping rule:** Pass `project_dir` (set to the active repository root) on **all 7 broker tools** so the broker evaluates the effective policy (`global ∪ matched workspace` from the user's out-of-workspace `policy.json`). When the MCP host advertises `roots`, the broker also verifies that `project_dir` stays within host-reported workspace roots.
 
-## Tiered Discovery & Execution Workflow
+## Discovery & Execution Workflow
 
-### Step 1 — Tier 1: Check the project manifest first (`inspect_manifest`)
+### Step 1 — Check the project manifest first (`inspect_manifest`)
 
 Always start by calling `inspect_manifest` with `project_dir` set to the active repository root.
 
@@ -27,7 +27,7 @@ Always start by calling `inspect_manifest` with `project_dir` set to the active 
   - `matched_workspace` (which `"workspaces"` rule in `policy.json` matched, if any), authentication status (`auth_mode`, `effective_auth_backend`, `service_account_configured` — boolean only, never token values), and whether each vault, Environment, and egress host is currently approved under the effective policy.
 - **Security boundary:** A repository's `agy-1pass.json` **cannot self-approve** vaults, Environments, or egress hosts. Only the user's out-of-workspace `policy.json` authorizes egress and access.
 
-### Step 2 — Tier 3: Allowlisted metadata discovery & disambiguation
+### Step 2 — Allowlisted metadata discovery & disambiguation
 
 If the secret is not declared in `agy-1pass.json`:
 
@@ -134,21 +134,6 @@ agy-1pass policy --workspace /path/to/repo show
 
 After the user approves the policy or auth change, retry the original `agy-1pass_broker` tool call.
 
-### Step 6 — Headless Git Push & Commit Signing (Service Account SSH Agent)
+### Step 6 — Git SSH Push & Commit Signing
 
-For headless or remote Git push and SSH commit signing under Service Account mode, **never** extract SSH private keys with `op read` or write private keys to disk. Instead, instruct the user to use `agy-1pass`'s built-in ephemeral lazy SSH agent and non-secret public-key cache:
-
-```bash
-# Discover SSH Key items from allowlisted vault(s) into non-secret ssh-pubkey-cache.json
-agy-1pass ssh refresh
-agy-1pass ssh list
-
-# Point Git SSH transport and SSH commit signing at agy-1pass (auto-switches between desktop & service-account modes)
-git config core.sshCommand "agy-1pass git-ssh"
-git config gpg.format ssh
-git config gpg.ssh.program "<path-to-agy-1pass>"       # e.g. C:/Users/<you>/go/bin/agy-1pass.exe or $(which agy-1pass)
-git config user.signingkey "key::ssh-ed25519 AAAA..."  # copy public key from `agy-1pass ssh list`
-git config commit.gpgsign true
-```
-
-In `desktop` mode, `agy-1pass` transparently delegates to native `ssh` / `op-ssh-sign`; in `service-account` mode, it serves only the requested key lazily in memory and tears down immediately when Git finishes.
+For setting up or troubleshooting 1Password SSH keys for Git push (`agy-1pass git-ssh`), SSH commit signing (`agy-1pass -Y` / `git-sign`), or cached SSH public keys (`agy-1pass ssh list|refresh`), switch to the dedicated **`1password-ssh-git`** skill (never extract SSH private keys with `op read`).
