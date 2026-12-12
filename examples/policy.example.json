@@ -1,4 +1,5 @@
 {
+  "authMode": "auto",
   "defaultAccount": "my.1password.com",
   "allowedVaults": [],
   "allowedEnvironments": [],

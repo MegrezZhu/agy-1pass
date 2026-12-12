@@ -26,6 +26,31 @@ const (
 	localManifestFileName = "agy-1pass.local.json"
 )
 
+// Supported authMode values for Policy.AuthMode.
+const (
+	AuthModeAuto           = "auto"
+	AuthModeServiceAccount = "service-account"
+	AuthModeDesktop        = "desktop"
+	AuthModeDesktopFirst   = "desktop-first"
+)
+
+// NormalizeAuthMode validates and canonicalizes a Policy.AuthMode value.
+// Empty string defaults to AuthModeAuto. Unknown values fail closed.
+func NormalizeAuthMode(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", AuthModeAuto:
+		return AuthModeAuto, nil
+	case AuthModeServiceAccount:
+		return AuthModeServiceAccount, nil
+	case AuthModeDesktop:
+		return AuthModeDesktop, nil
+	case AuthModeDesktopFirst:
+		return AuthModeDesktopFirst, nil
+	default:
+		return "", fmt.Errorf("invalid authMode %q: must be one of %s, %s, %s, %s", raw, AuthModeAuto, AuthModeServiceAccount, AuthModeDesktop, AuthModeDesktopFirst)
+	}
+}
+
 // WorkspacePolicy defines per-workspace allowlists stored inside the out-of-workspace
 // policy.json under Policy.Workspaces.
 type WorkspacePolicy struct {
@@ -37,6 +62,7 @@ type WorkspacePolicy struct {
 // Policy defines the local, user-controlled allowlists that authorize vault,
 // Environment, and outbound host access. Empty lists are default-deny.
 type Policy struct {
+	AuthMode            string                     `json:"authMode,omitempty"`
 	DefaultAccount      string                     `json:"defaultAccount,omitempty"`
 	AllowedVaults       []string                   `json:"allowedVaults"`
 	AllowedEnvironments []string                   `json:"allowedEnvironments"`
@@ -240,6 +266,13 @@ func LoadPolicy(path string) (*Policy, error) {
 	if err := decodeStrictJSONObject(data, &p); err != nil {
 		return nil, fmt.Errorf("parse policy file %q: %w", path, err)
 	}
+	if strings.TrimSpace(p.AuthMode) != "" {
+		normMode, err := NormalizeAuthMode(p.AuthMode)
+		if err != nil {
+			return nil, fmt.Errorf("parse policy file %q: %w", path, err)
+		}
+		p.AuthMode = normMode
+	}
 	for k := range p.Workspaces {
 		if strings.TrimSpace(k) == "" {
 			return nil, fmt.Errorf("parse policy file %q: workspaces contains an empty path key", path)
@@ -257,8 +290,17 @@ func SavePolicy(path string, p *Policy) error {
 	if p == nil {
 		return errors.New("policy is nil")
 	}
+	var normAuthMode string
+	if strings.TrimSpace(p.AuthMode) != "" {
+		var err error
+		normAuthMode, err = NormalizeAuthMode(p.AuthMode)
+		if err != nil {
+			return err
+		}
+	}
 
 	out := Policy{
+		AuthMode:            normAuthMode,
 		DefaultAccount:      p.DefaultAccount,
 		AllowedVaults:       cloneSliceNonNil(p.AllowedVaults),
 		AllowedEnvironments: cloneSliceNonNil(p.AllowedEnvironments),
@@ -513,6 +555,7 @@ func (p *Policy) EffectivePolicy(projectDir string) (effective *Policy, matchedW
 		return newEmptyPolicy(), ""
 	}
 	eff := &Policy{
+		AuthMode:            p.AuthMode,
 		DefaultAccount:      p.DefaultAccount,
 		AllowedVaults:       cloneSliceNonNil(p.AllowedVaults),
 		AllowedEnvironments: cloneSliceNonNil(p.AllowedEnvironments),

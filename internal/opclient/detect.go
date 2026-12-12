@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/1password/onepassword-sdk-go"
+
+	"agy-1pass/internal/scrub"
 )
 
 const (
@@ -102,6 +104,39 @@ func AlternateApostrophe(s string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// ValidateServiceAccountTokenFormat validates basic syntax of a 1Password Service Account token.
+func ValidateServiceAccountTokenFormat(token string) (string, error) {
+	tok := strings.TrimSpace(token)
+	if tok == "" {
+		return "", errors.New("service account token must not be empty")
+	}
+	if !strings.HasPrefix(tok, "ops_") {
+		return "", errors.New("invalid 1Password Service Account token format: expected token starting with \"ops_\"")
+	}
+	return tok, nil
+}
+
+// ValidateServiceAccountToken verifies a Service Account token live via onepassword.WithServiceAccountToken
+// and a lightweight Vaults().List(ctx) call. Scrubs the token from any returned error.
+func ValidateServiceAccountToken(ctx context.Context, token string) error {
+	tok, err := ValidateServiceAccountTokenFormat(token)
+	if err != nil {
+		return err
+	}
+	scrubber := scrub.New([]string{tok})
+	client, err := onepassword.NewClient(ctx,
+		onepassword.WithServiceAccountToken(tok),
+		onepassword.WithIntegrationInfo(DefaultIntegrationName, DefaultIntegrationVersion),
+	)
+	if err != nil {
+		return errors.New(scrubber.Scrub(fmt.Sprintf("1Password Service Account verification failed: %v", err)))
+	}
+	if _, err := client.Vaults().List(ctx); err != nil {
+		return errors.New(scrubber.Scrub(fmt.Sprintf("1Password Service Account token check failed: %v", err)))
+	}
+	return nil
 }
 
 // ValidateDesktopAccount verifies that account (display name or Account UUID) is accepted

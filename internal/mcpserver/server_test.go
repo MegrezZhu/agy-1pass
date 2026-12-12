@@ -42,12 +42,23 @@ type mockOpClient struct {
 	getItemMetaCalls int
 	resolveSecCalls  int
 	resolveEnvCalls  int
+	activeSecrets    []string
+	listVaultsErr    error
+}
+
+func (m *mockOpClient) ActiveSecrets() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]string(nil), m.activeSecrets...)
 }
 
 func (m *mockOpClient) ListVaults(_ context.Context) ([]opclient.VaultMetadata, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.listVaultsCalls++
+	if m.listVaultsErr != nil {
+		return nil, m.listVaultsErr
+	}
 	return append([]opclient.VaultMetadata(nil), m.vaults...), nil
 }
 
@@ -1195,5 +1206,70 @@ func TestBroker_MCPRootsAntiSpoofing(t *testing.T) {
 	})
 	if res.IsError || len(envOut.Environments) != 1 || envOut.Environments[0].Name != "env-a" {
 		t.Fatalf("expected non-roots client graceful fallback to repoA env-a, got isError=%v out=%+v", res.IsError, envOut)
+	}
+}
+
+func TestBroker_InspectManifestAuthStatusAndActiveSATokenScrubbing(t *testing.T) {
+	const activeSATok = "ops_ACTIVE_BROKER_SA_SECRET_999888777"
+
+	base := t.TempDir()
+	policyPath := filepath.Join(base, "policy.json")
+	projDir := filepath.Join(base, "repo")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	pol := &policy.Policy{
+		AuthMode:       policy.AuthModeAuto,
+		DefaultAccount: "Alice",
+		AllowedVaults:  []string{"Dev"},
+	}
+	if err := policy.SavePolicy(policyPath, pol); err != nil {
+		t.Fatalf("SavePolicy: %v", err)
+	}
+
+	// Simulate an existing service-account.enc envelope next to policy.json (no real keyring touched!).
+	if err := os.WriteFile(filepath.Join(base, "service-account.enc"), []byte(`{"version":1}`), 0o600); err != nil {
+		t.Fatalf("write fake envelope: %v", err)
+	}
+
+	mock := &mockOpClient{
+		activeSecrets: []string{activeSATok},
+		listVaultsErr: errors.New("upstream failed carrying " + activeSATok),
+	}
+
+	cs := newTestSession(t, Config{
+		PolicyPath: policyPath,
+		OpClient:   mock,
+	})
+
+	// 1. inspect_manifest reports auth_mode=auto, effective_auth_backend=service-account, service_account_configured=true.
+	res, insp := callToolJSON[InspectManifestOutput](t, cs, "inspect_manifest", map[string]any{"project_dir": projDir})
+	if res.IsError {
+		t.Fatalf("inspect_manifest failed: %s", toolResultText(res))
+	}
+	if insp.AuthMode != "auto" || insp.EffectiveAuthBackend != "service-account" || !insp.ServiceAccountConfigured {
+		t.Fatalf("unexpected inspect_manifest auth fields: %+v", insp)
+	}
+	if strings.Contains(toolResultText(res), activeSATok) {
+		t.Fatalf("inspect_manifest must never contain SA token")
+	}
+
+	// 2. Switching policy authMode to "desktop" changes effective_auth_backend to "desktop" while keeping service_account_configured=true.
+	pol.AuthMode = policy.AuthModeDesktop
+	if err := policy.SavePolicy(policyPath, pol); err != nil {
+		t.Fatalf("SavePolicy desktop: %v", err)
+	}
+	res, insp = callToolJSON[InspectManifestOutput](t, cs, "inspect_manifest", map[string]any{"project_dir": projDir})
+	if res.IsError || insp.AuthMode != "desktop" || insp.EffectiveAuthBackend != "desktop" || !insp.ServiceAccountConfigured {
+		t.Fatalf("expected desktop override in inspect_manifest, got isError=%v out=%+v", res.IsError, insp)
+	}
+
+	// 3. Active SA token is scrubbed from tool errors!
+	res, _ = callToolJSON[SearchSecretsOutput](t, cs, "search_secrets", map[string]any{"project_dir": projDir})
+	if !res.IsError {
+		t.Fatalf("expected search_secrets error")
+	}
+	if strings.Contains(toolResultText(res), activeSATok) || !strings.Contains(toolResultText(res), scrub.RedactedPlaceholder) {
+		t.Fatalf("expected active SA token scrubbed from tool error, got: %q", toolResultText(res))
 	}
 }

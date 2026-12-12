@@ -763,3 +763,53 @@ func TestEnsureWorkspaceReusesCanonicalKey(t *testing.T) {
 		t.Fatalf("expected EnsureWorkspace to reuse key %q, got %q (map len %d)", k1, k2, len(p.Workspaces))
 	}
 }
+
+func TestAuthModeValidationPersistenceAndEffectivePolicy(t *testing.T) {
+	valid := map[string]string{
+		"":                AuthModeAuto,
+		"auto":            AuthModeAuto,
+		" AUTO ":          AuthModeAuto,
+		"service-account": AuthModeServiceAccount,
+		"desktop":         AuthModeDesktop,
+		"desktop-first":   AuthModeDesktopFirst,
+	}
+	for raw, want := range valid {
+		got, err := NormalizeAuthMode(raw)
+		if err != nil || got != want {
+			t.Fatalf("NormalizeAuthMode(%q) = (%q, %v), want (%q, nil)", raw, got, err, want)
+		}
+	}
+	for _, invalid := range []string{"sa", "invalid", "keyring", "*"} {
+		if _, err := NormalizeAuthMode(invalid); err == nil {
+			t.Fatalf("expected NormalizeAuthMode(%q) to fail closed", invalid)
+		}
+	}
+
+	// Save & Load preserves AuthMode; EffectivePolicy preserves AuthMode.
+	pPath := filepath.Join(t.TempDir(), "policy.json")
+	pol := &Policy{
+		AuthMode:       AuthModeServiceAccount,
+		DefaultAccount: "acct",
+		AllowedVaults:  []string{"Dev"},
+	}
+	if err := SavePolicy(pPath, pol); err != nil {
+		t.Fatalf("SavePolicy: %v", err)
+	}
+	loaded, err := LoadPolicy(pPath)
+	if err != nil || loaded.AuthMode != AuthModeServiceAccount {
+		t.Fatalf("LoadPolicy AuthMode = %q err=%v", loaded.AuthMode, err)
+	}
+	eff, _ := loaded.EffectivePolicy(t.TempDir())
+	if eff.AuthMode != AuthModeServiceAccount {
+		t.Fatalf("EffectivePolicy did not preserve AuthMode: got %q", eff.AuthMode)
+	}
+
+	// Unknown authMode in policy.json fails closed.
+	badPath := filepath.Join(t.TempDir(), "bad-auth.json")
+	if err := os.WriteFile(badPath, []byte(`{"authMode":"bogus","allowedVaults":[]}`), 0o600); err != nil {
+		t.Fatalf("write bad-auth.json: %v", err)
+	}
+	if _, err := LoadPolicy(badPath); err == nil {
+		t.Fatalf("expected invalid authMode in policy.json to fail closed")
+	}
+}

@@ -7,11 +7,50 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"agy-1pass/internal/opclient"
 	"agy-1pass/internal/policy"
+	"agy-1pass/internal/tokenstore"
 )
+
+type memKeyring struct {
+	mu      sync.Mutex
+	entries map[string]string
+}
+
+func newMemKeyring() *memKeyring {
+	return &memKeyring{entries: make(map[string]string)}
+}
+
+func (m *memKeyring) Set(service, user, secret string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.entries[service+"\x00"+user] = secret
+	return nil
+}
+
+func (m *memKeyring) Get(service, user string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	v, ok := m.entries[service+"\x00"+user]
+	if !ok {
+		return "", tokenstore.ErrNotFound
+	}
+	return v, nil
+}
+
+func (m *memKeyring) Delete(service, user string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := service + "\x00" + user
+	if _, ok := m.entries[k]; !ok {
+		return tokenstore.ErrNotFound
+	}
+	delete(m.entries, k)
+	return nil
+}
 
 func TestCLI_PolicyFlagBeforeAndAfterSubcommand(t *testing.T) {
 	tmpPolicy := filepath.Join(t.TempDir(), "custom-policy.json")
@@ -343,5 +382,125 @@ func TestCLI_WorkspaceFlagOnPolicyAndDoctor(t *testing.T) {
 				t.Fatalf("expected --workspace rejection on %s, got code=%d stderr=%q", tc.name, code, stderr.String())
 			}
 		})
+	}
+}
+
+func TestCLI_AuthAndSetAuthMode(t *testing.T) {
+	const testToken = "ops_TEST_SERVICE_ACCOUNT_TOKEN_999888777"
+	t.Setenv(opclient.EnvServiceAccountToken, "")
+	t.Setenv(opclient.EnvAccountName, "")
+
+	base := t.TempDir()
+	tmpPolicy := filepath.Join(base, "policy.json")
+	kr := newMemKeyring()
+
+	verifiedTokens := []string{}
+	deps := cliDeps{
+		keyring: kr,
+		validateSAToken: func(_ context.Context, tok string) error {
+			verifiedTokens = append(verifiedTokens, tok)
+			return nil
+		},
+	}
+
+	var stdout, stderr bytes.Buffer
+
+	// 1. Positional arg MUST be rejected with process-list/shell-history warning!
+	code := runWithDeps([]string{"auth", "--policy", tmpPolicy, "set-service-account", testToken}, strings.NewReader(""), &stdout, &stderr, deps)
+	if code == 0 || !strings.Contains(stderr.String(), "process lists") || !strings.Contains(stderr.String(), "shell history") {
+		t.Fatalf("expected positional token arg rejection, got code=%d stderr=%q", code, stderr.String())
+	}
+
+	// 2. Non-ops_ token rejected before calling validateSAToken.
+	stdout.Reset()
+	stderr.Reset()
+	code = runWithDeps([]string{"auth", "--policy", tmpPolicy, "set-service-account", "--stdin"}, strings.NewReader("bad_token\n"), &stdout, &stderr, deps)
+	if code == 0 || len(verifiedTokens) != 0 {
+		t.Fatalf("expected non-ops_ token rejected, got code=%d verified=%d stderr=%q", code, len(verifiedTokens), stderr.String())
+	}
+
+	// 3. Valid token via --stdin verifies live, stores encrypted envelope + keyring key, and NEVER prints token!
+	stdout.Reset()
+	stderr.Reset()
+	code = runWithDeps([]string{"auth", "--policy", tmpPolicy, "set-service-account", "--stdin"}, strings.NewReader(testToken+"\n"), &stdout, &stderr, deps)
+	if code != 0 || len(verifiedTokens) != 1 || verifiedTokens[0] != testToken {
+		t.Fatalf("set-service-account --stdin failed: code=%d verified=%v stderr=%q", code, verifiedTokens, stderr.String())
+	}
+	if strings.Contains(stdout.String(), testToken) || strings.Contains(stdout.String(), "ops_") {
+		t.Fatalf("set-service-account must NEVER print token value or prefix: %q", stdout.String())
+	}
+
+	// Verify decrypted round-trip via tokenstore using fake keyring.
+	gotTok, err := tokenstore.New(tmpPolicy, kr).Get()
+	if err != nil || gotTok != testToken {
+		t.Fatalf("stored token mismatch: got %q err=%v", gotTok, err)
+	}
+
+	// 4. auth status, doctor, and policy show report configured (OS keyring) and NEVER print token!
+	for _, cmdArgs := range [][]string{
+		{"auth", "--policy", tmpPolicy, "status"},
+		{"doctor", "--policy", tmpPolicy},
+		{"policy", "--policy", tmpPolicy, "show"},
+	} {
+		stdout.Reset()
+		stderr.Reset()
+		code = runWithDeps(cmdArgs, strings.NewReader(""), &stdout, &stderr, deps)
+		outStr := stdout.String()
+		if code != 0 || !strings.Contains(outStr, "configured (OS keyring)") || !strings.Contains(outStr, "service-account") {
+			t.Fatalf("%v unexpected output: code=%d stdout=%q stderr=%q", cmdArgs, code, outStr, stderr.String())
+		}
+		if strings.Contains(outStr, testToken) || strings.Contains(outStr, "ops_") {
+			t.Fatalf("%v leaked token value or prefix: %q", cmdArgs, outStr)
+		}
+	}
+
+	// 5. policy set-auth-mode desktop switches effective backend without deleting token; invalid mode & --workspace rejected!
+	stdout.Reset()
+	stderr.Reset()
+	code = runWithDeps([]string{"policy", "--policy", tmpPolicy, "set-auth-mode", "desktop"}, strings.NewReader(""), &stdout, &stderr, deps)
+	if code != 0 {
+		t.Fatalf("set-auth-mode desktop failed: code=%d stderr=%q", code, stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = runWithDeps([]string{"auth", "--policy", tmpPolicy, "status"}, strings.NewReader(""), &stdout, &stderr, deps)
+	if code != 0 || !strings.Contains(stdout.String(), "Auth mode:         desktop") || !strings.Contains(stdout.String(), "Effective backend: not configured") || !strings.Contains(stdout.String(), "configured (OS keyring)") {
+		t.Fatalf("auth status after desktop switch unexpected:\n%s", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code = runWithDeps([]string{"policy", "--policy", tmpPolicy, "set-auth-mode", "bogus"}, strings.NewReader(""), &stdout, &stderr, deps); code == 0 {
+		t.Fatalf("expected invalid authMode to be rejected")
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code = runWithDeps([]string{"policy", "--policy", tmpPolicy, "--workspace", base, "set-auth-mode", "auto"}, strings.NewReader(""), &stdout, &stderr, deps); code == 0 {
+		t.Fatalf("expected --workspace rejected on set-auth-mode")
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code = runWithDeps([]string{"auth", "--policy", tmpPolicy, "--workspace", base, "status"}, strings.NewReader(""), &stdout, &stderr, deps); code == 0 {
+		t.Fatalf("expected --workspace rejected on auth")
+	}
+
+	// 6. --no-verify skips live validator.
+	stdout.Reset()
+	stderr.Reset()
+	code = runWithDeps([]string{"auth", "--policy", tmpPolicy, "set-service-account", "--stdin", "--no-verify"}, strings.NewReader(testToken+"\n"), &stdout, &stderr, deps)
+	if code != 0 || len(verifiedTokens) != 1 {
+		t.Fatalf("expected --no-verify to skip live validator, code=%d verified=%d stderr=%q", code, len(verifiedTokens), stderr.String())
+	}
+
+	// 7. clear-service-account removes both envelope and keyring entry idempotently.
+	stdout.Reset()
+	stderr.Reset()
+	code = runWithDeps([]string{"auth", "--policy", tmpPolicy, "clear-service-account"}, strings.NewReader(""), &stdout, &stderr, deps)
+	if code != 0 || tokenstore.New(tmpPolicy, kr).Exists() {
+		t.Fatalf("clear-service-account failed: code=%d stderr=%q", code, stderr.String())
+	}
+	code = runWithDeps([]string{"auth", "--policy", tmpPolicy, "clear-service-account"}, strings.NewReader(""), &stdout, &stderr, deps)
+	if code != 0 {
+		t.Fatalf("second idempotent clear-service-account failed: code=%d stderr=%q", code, stderr.String())
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 
@@ -403,5 +404,131 @@ func TestSDKClient_AccountNotFoundWrapsWithActionableHints(t *testing.T) {
 		if !strings.Contains(msg, want) {
 			t.Errorf("expected hint %q in ensureBackend error:\n%s", want, msg)
 		}
+	}
+}
+
+func TestSDKClient_AllFourAuthModesAndPrecedence(t *testing.T) {
+	const keyringTok = "ops_KEYRING_SECRET_TOKEN_111111"
+	const envTok = "ops_ENV_SECRET_TOKEN_222222"
+
+	runMode := func(t *testing.T, authMode string, acct string, krTok string, krErr error, envSATok string) (resolvedAuth, error) {
+		t.Helper()
+		var got resolvedAuth
+		client := NewSDKClient(AuthConfig{
+			AuthModeFunc:    func() string { return authMode },
+			AccountNameFunc: func() string { return acct },
+			ServiceAccountTokenFunc: func() (string, string, error) {
+				if krErr != nil {
+					return "", "", krErr
+				}
+				return krTok, "OS keyring", nil
+			},
+		})
+		client.getenv = func(k string) string {
+			if k == EnvServiceAccountToken {
+				return envSATok
+			}
+			return ""
+		}
+		client.factory = func(_ context.Context, auth resolvedAuth) (sdkBackend, error) {
+			got = auth
+			return &fakeBackend{vaults: &fakeVaultsAPI{}}, nil
+		}
+		_, err := client.ListVaults(context.Background())
+		return got, err
+	}
+
+	t.Run("auto prefers SA (keyring > env) over desktop", func(t *testing.T) {
+		got, err := runMode(t, "auto", "Alice", keyringTok, nil, envTok)
+		if err != nil || got.mode != AuthModeServiceAccount || got.serviceToken != keyringTok {
+			t.Fatalf("expected auto to pick keyring SA token, got (%+v, %v)", got, err)
+		}
+		got, err = runMode(t, "", "Alice", "", errors.New("not found sentinel"), envTok)
+		// non-ErrNotFound error from tokenstore MUST fail closed!
+		if err == nil || !strings.Contains(err.Error(), "fail-closed") {
+			t.Fatalf("expected corrupted/unreadable tokenstore to fail closed, got (%+v, %v)", got, err)
+		}
+		got, err = runMode(t, "", "Alice", "", os.ErrNotExist, envTok)
+		if err != nil || got.mode != AuthModeServiceAccount || got.serviceToken != envTok {
+			t.Fatalf("expected auto to fall back to env SA when keyring absent, got (%+v, %v)", got, err)
+		}
+		got, err = runMode(t, "auto", "Alice", "", os.ErrNotExist, "")
+		if err != nil || got.mode != AuthModeDesktop || got.accountName != "Alice" {
+			t.Fatalf("expected auto to fall back to desktop when no SA configured, got (%+v, %v)", got, err)
+		}
+	})
+
+	t.Run("service-account ignores desktop and fails closed when absent", func(t *testing.T) {
+		got, err := runMode(t, "service-account", "Alice", "", os.ErrNotExist, "")
+		if !errors.Is(err, ErrNotConfigured) {
+			t.Fatalf("expected ErrNotConfigured in service-account mode with no SA token, got (%+v, %v)", got, err)
+		}
+		got, err = runMode(t, "service-account", "Alice", keyringTok, nil, "")
+		if err != nil || got.mode != AuthModeServiceAccount {
+			t.Fatalf("expected service-account auth, got (%+v, %v)", got, err)
+		}
+	})
+
+	t.Run("desktop strictly ignores stored and env SA tokens", func(t *testing.T) {
+		got, err := runMode(t, "desktop", "Alice", keyringTok, nil, envTok)
+		if err != nil || got.mode != AuthModeDesktop || got.accountName != "Alice" {
+			t.Fatalf("expected desktop mode to ignore SA tokens, got (%+v, %v)", got, err)
+		}
+		// Even with corrupted tokenstore error, desktop mode must NOT touch SA store!
+		got, err = runMode(t, "desktop", "Alice", "", errors.New("corrupted"), envTok)
+		if err != nil || got.mode != AuthModeDesktop {
+			t.Fatalf("expected desktop mode to ignore SA store entirely, got (%+v, %v)", got, err)
+		}
+	})
+
+	t.Run("desktop-first prefers desktop then falls back to SA", func(t *testing.T) {
+		got, err := runMode(t, "desktop-first", "Alice", keyringTok, nil, "")
+		if err != nil || got.mode != AuthModeDesktop {
+			t.Fatalf("expected desktop-first to choose desktop when configured, got (%+v, %v)", got, err)
+		}
+		got, err = runMode(t, "desktop-first", "", keyringTok, nil, "")
+		if err != nil || got.mode != AuthModeServiceAccount || got.serviceToken != keyringTok {
+			t.Fatalf("expected desktop-first to fall back to SA when desktop absent, got (%+v, %v)", got, err)
+		}
+	})
+}
+
+func TestSDKClient_NoSilentEscalationAndSATokenScrubbing(t *testing.T) {
+	const saToken = "ops_SUPER_SECRET_SA_TOKEN_987654321"
+	factoryModes := []AuthMode{}
+
+	client := NewSDKClient(AuthConfig{
+		AuthMode:            "auto",
+		AccountName:         "Alice",
+		ServiceAccountToken: saToken,
+	})
+	client.factory = func(_ context.Context, auth resolvedAuth) (sdkBackend, error) {
+		factoryModes = append(factoryModes, auth.mode)
+		return &fakeBackend{
+			items: &fakeItemsAPI{
+				err: errors.New("vault Personal not found using token " + saToken),
+			},
+		}, nil
+	}
+
+	_, err := client.ListItems(context.Background(), "Personal")
+	if err == nil {
+		t.Fatalf("expected error")
+	}
+	// Must NOT silently escalate to DesktopAuth!
+	if len(factoryModes) != 1 || factoryModes[0] != AuthModeServiceAccount {
+		t.Fatalf("expected strictly 1 SA backend call with zero DesktopAuth escalation, got %v", factoryModes)
+	}
+	// Must scrub SA token from error!
+	if strings.Contains(err.Error(), saToken) {
+		t.Fatalf("SA token leaked in error: %s", err.Error())
+	}
+	// Must include actionable hint to switch to desktop mode if intended.
+	if !strings.Contains(err.Error(), "agy-1pass policy set-auth-mode desktop") {
+		t.Fatalf("expected set-auth-mode desktop hint in SA permission error, got: %s", err.Error())
+	}
+	// ActiveSecrets exposes active SA token for mcpserver scrubbing.
+	if active := client.ActiveSecrets(); len(active) != 1 || active[0] != saToken {
+		t.Fatalf("expected ActiveSecrets to return active SA token")
 	}
 }

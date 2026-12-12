@@ -22,6 +22,7 @@ import (
 	"agy-1pass/internal/policy"
 	"agy-1pass/internal/runner"
 	"agy-1pass/internal/scrub"
+	"agy-1pass/internal/tokenstore"
 )
 
 const (
@@ -200,6 +201,27 @@ func (b *Broker) loadPolicy() (*policy.Policy, error) {
 	return pol, nil
 }
 
+func (b *Broker) activeSecretValues() []string {
+	type secretProvider interface {
+		ActiveSecrets() []string
+	}
+	if sp, ok := b.op.(secretProvider); ok {
+		return sp.ActiveSecrets()
+	}
+	return nil
+}
+
+func (b *Broker) scrubErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	active := b.activeSecretValues()
+	if len(active) == 0 {
+		return err
+	}
+	return errors.New(scrub.New(active).Scrub(err.Error()))
+}
+
 // resolveEffectivePolicy loads policy.json, validates explicit projectDir / fallbackDir
 // against MCP host workspace roots when the client advertises roots, and returns the
 // effective policy (global ∪ longest canonical matching workspace).
@@ -349,7 +371,7 @@ func (b *Broker) handleListEnvironments(ctx context.Context, req *mcp.CallToolRe
 
 	allEnvs, err := b.op.ListEnvironments(ctx)
 	if err != nil {
-		return nil, ListEnvironmentsOutput{}, err
+		return nil, ListEnvironmentsOutput{}, b.scrubErr(err)
 	}
 
 	allowed := make([]opclient.EnvironmentMetadata, 0, len(allEnvs))
@@ -391,12 +413,12 @@ func (b *Broker) handleListEnvironmentSecrets(ctx context.Context, req *mcp.Call
 	}
 	resolvedEnvID, err := b.verifyAllowedEnvironment(ctx, pol, envRef)
 	if err != nil {
-		return nil, ListEnvironmentSecretsOutput{}, err
+		return nil, ListEnvironmentSecretsOutput{}, b.scrubErr(err)
 	}
 
 	secrets, err := b.op.ListEnvironmentSecretNames(ctx, resolvedEnvID)
 	if err != nil {
-		return nil, ListEnvironmentSecretsOutput{}, err
+		return nil, ListEnvironmentSecretsOutput{}, b.scrubErr(err)
 	}
 	if secrets == nil {
 		secrets = []opclient.EnvironmentSecretMetadata{}
@@ -493,7 +515,7 @@ func (b *Broker) handleSearchSecrets(ctx context.Context, req *mcp.CallToolReque
 
 	vaults, err := b.op.ListVaults(ctx)
 	if err != nil {
-		return nil, SearchSecretsOutput{}, err
+		return nil, SearchSecretsOutput{}, b.scrubErr(err)
 	}
 
 	var allowedVaults []opclient.VaultMetadata
@@ -520,7 +542,7 @@ func (b *Broker) handleSearchSecrets(ctx context.Context, req *mcp.CallToolReque
 		}
 		items, err := b.op.ListItems(ctx, v.ID)
 		if err != nil {
-			return nil, SearchSecretsOutput{}, err
+			return nil, SearchSecretsOutput{}, b.scrubErr(err)
 		}
 		for _, it := range items {
 			if len(results) >= limit {
@@ -543,7 +565,7 @@ func (b *Broker) handleSearchSecrets(ctx context.Context, req *mcp.CallToolReque
 			if input.IncludeFields {
 				detail, err := b.op.GetItemMetadata(ctx, v.ID, it.ID)
 				if err != nil {
-					return nil, SearchSecretsOutput{}, err
+					return nil, SearchSecretsOutput{}, b.scrubErr(err)
 				}
 				entry.Fields = detail.Fields
 			}
@@ -596,7 +618,7 @@ func (b *Broker) handleFindLoginHint(ctx context.Context, req *mcp.CallToolReque
 
 	vaults, err := b.op.ListVaults(ctx)
 	if err != nil {
-		return nil, FindLoginHintOutput{}, err
+		return nil, FindLoginHintOutput{}, b.scrubErr(err)
 	}
 
 	hints := make([]LoginHint, 0)
@@ -606,7 +628,7 @@ func (b *Broker) handleFindLoginHint(ctx context.Context, req *mcp.CallToolReque
 		}
 		items, err := b.op.ListItems(ctx, v.ID)
 		if err != nil {
-			return nil, FindLoginHintOutput{}, err
+			return nil, FindLoginHintOutput{}, b.scrubErr(err)
 		}
 		for _, it := range items {
 			if normalizeCategory(it.Category) != "login" {
@@ -663,6 +685,9 @@ type InspectManifestOutput struct {
 	ManifestFound                bool                   `json:"manifest_found"`
 	PolicyPath                   string                 `json:"policy_path"`
 	MatchedWorkspace             string                 `json:"matched_workspace,omitempty"`
+	AuthMode                     string                 `json:"auth_mode"`
+	EffectiveAuthBackend         string                 `json:"effective_auth_backend"`
+	ServiceAccountConfigured     bool                   `json:"service_account_configured"`
 	DefaultAccountSet            bool                   `json:"default_account_set"`
 	EffectiveAllowedVaults       []string               `json:"effective_allowed_vaults"`
 	EffectiveAllowedEnvironments []string               `json:"effective_allowed_environments"`
@@ -697,12 +722,17 @@ func (b *Broker) handleInspectManifest(ctx context.Context, req *mcp.CallToolReq
 		effHosts[k] = append([]string{}, v...)
 	}
 
+	authStatus := opclient.InspectAuthStatus(pol, tokenstore.New(b.policyPath, nil).Exists(), os.Getenv)
+
 	out := InspectManifestOutput{
 		ProjectDir:                   dir,
 		ManifestFound:                manifestFound,
 		PolicyPath:                   b.policyPath,
 		MatchedWorkspace:             matchedWorkspace,
-		DefaultAccountSet:            strings.TrimSpace(pol.DefaultAccount) != "" || strings.TrimSpace(os.Getenv(opclient.EnvAccountName)) != "",
+		AuthMode:                     authStatus.AuthMode,
+		EffectiveAuthBackend:         authStatus.EffectiveBackend,
+		ServiceAccountConfigured:     authStatus.ServiceAccountConfigured,
+		DefaultAccountSet:            authStatus.DesktopConfigured,
 		EffectiveAllowedVaults:       effVaults,
 		EffectiveAllowedEnvironments: effEnvs,
 		EffectiveAllowedHostRules:    effHosts,
@@ -717,8 +747,12 @@ func (b *Broker) handleInspectManifest(ctx context.Context, req *mcp.CallToolReq
 		}
 	}
 
-	if !out.DefaultAccountSet && strings.TrimSpace(os.Getenv(opclient.EnvServiceAccountToken)) == "" {
-		addCmd("agy-1pass policy set-account")
+	if authStatus.EffectiveBackend == "not configured" {
+		if authStatus.AuthMode == policy.AuthModeServiceAccount {
+			addCmd("agy-1pass auth set-service-account")
+		} else {
+			addCmd("agy-1pass policy set-account")
+		}
 	}
 
 	wsFlag := ""
@@ -868,8 +902,10 @@ func (b *Broker) handleAuthenticatedHTTP(ctx context.Context, req *mcp.CallToolR
 	}, resolver)
 
 	resolvedMu.Lock()
-	scrubber := scrub.New(resolvedValues)
+	allToScrub := append([]string{}, resolvedValues...)
 	resolvedMu.Unlock()
+	allToScrub = append(allToScrub, b.activeSecretValues()...)
+	scrubber := scrub.New(allToScrub)
 
 	if err != nil {
 		return nil, AuthenticatedHTTPOutput{}, errors.New(scrubber.Scrub(err.Error()))
@@ -943,7 +979,9 @@ func (b *Broker) handleRunWithSecrets(ctx context.Context, req *mcp.CallToolRequ
 		if e == nil {
 			return nil
 		}
-		return errors.New(scrub.New(secretValues).Scrub(e.Error()))
+		vals := append([]string{}, secretValues...)
+		vals = append(vals, b.activeSecretValues()...)
+		return errors.New(scrub.New(vals).Scrub(e.Error()))
 	}
 
 	if envRef != "" {
@@ -991,7 +1029,9 @@ func (b *Broker) handleRunWithSecrets(ctx context.Context, req *mcp.CallToolRequ
 		Env:            envMap,
 		TimeoutSeconds: input.TimeoutSeconds,
 	})
-	scrubber := scrub.New(secretValues)
+	allSecrets := append([]string{}, secretValues...)
+	allSecrets = append(allSecrets, b.activeSecretValues()...)
+	scrubber := scrub.New(allSecrets)
 	if err != nil {
 		return nil, RunWithSecretsOutput{}, errors.New(scrubber.Scrub(err.Error()))
 	}

@@ -24,7 +24,7 @@ Always start by calling `inspect_manifest` with `project_dir` set to the active 
 - `inspect_manifest` reads the workspace's non-authoritative `agy-1pass.json` (plus optional gitignored `agy-1pass.local.json` overrides) and reports:
   - Optional project `environment`.
   - Declared secret aliases (`OPENAI_API_KEY`, etc.), their `op://` references, and informational `allowedHosts`.
-  - `matched_workspace` (which `"workspaces"` rule in `policy.json` matched, if any) and whether each vault, Environment, and egress host is currently approved under the effective policy.
+  - `matched_workspace` (which `"workspaces"` rule in `policy.json` matched, if any), authentication status (`auth_mode`, `effective_auth_backend`, `service_account_configured` — boolean only, never token values), and whether each vault, Environment, and egress host is currently approved under the effective policy.
 - **Security boundary:** A repository's `agy-1pass.json` **cannot self-approve** vaults, Environments, or egress hosts. Only the user's out-of-workspace `policy.json` authorizes egress and access.
 
 ### Step 2 — Tier 3: Allowlisted metadata discovery & disambiguation
@@ -86,25 +86,40 @@ Never retrieve, paste, or type passwords, passkeys, or TOTP codes into a browser
 1. Optionally call `find_login_hint` with `{ "domain": "github.com", "project_dir": "/path/to/repo" }`. It searches allowlisted vaults for matching `Login` items and returns **only** `{vault_title, item_title, url}` — never usernames, passwords, or TOTP codes.
 2. Share the vault/item hint with the user and pause so the user can sign in directly in the browser (using 1Password's own browser extension/autofill), then resume once they confirm login is complete.
 
-### Step 5 — Handling default-deny policy blocks (`agy-1pass policy`)
+### Step 5 — Handling default-deny policy & auth blocks (`agy-1pass policy` / `agy-1pass auth`)
 
-`policy.json` lives **outside** agent-writable workspaces (`~/.gemini/antigravity/plugin_data/agy-1pass/policy.json` for global plugin installs) and starts empty (**default-deny**). **Never** hand-edit `policy.json` or tell the user to put `policy.json` (or `.agents/mcp_config.json --policy`) inside a git repository.
+`policy.json` lives **outside** agent-writable workspaces (`~/.gemini/antigravity/plugin_data/agy-1pass/policy.json` for global plugin installs) and starts empty (**default-deny**). **Never** hand-edit `policy.json`, ask the user to paste a Service Account token into chat, pass a token as a positional CLI argument, or tell the user to put `policy.json` (or `.agents/mcp_config.json --policy`) inside a git repository.
 
-When `PLUGIN_DATA` is unset in a standalone terminal, `agy-1pass` automatically detects a globally installed Antigravity plugin (`~/.gemini/config/plugins/agy-1pass`) and targets `~/.gemini/antigravity/plugin_data/agy-1pass/policy.json` (pass `--policy <path>` to override). Prefer **`--workspace <dir>`** for per-project isolation (longest canonical directory-prefix match inside `"workspaces"`; keep top-level allowlists empty for strict isolation, and key `allowedHosts` by exact `op://<vault_id>/<item_id>/<field>` ref when sharing a vault across repositories).
+- **Auth modes (`policy.authMode`):**
+  - `auto` *(default)*: **Service Account > DesktopAuth** (uses a configured Service Account token first, else falls back to DesktopAuth).
+  - `service-account`: Service Account only (never touches 1Password Desktop IPC; fails closed if missing/revoked).
+  - `desktop`: DesktopAuth only (strictly ignores stored/env Service Account tokens so users can switch back to Windows Hello / Touch ID without deleting their stored token).
+  - `desktop-first`: DesktopAuth > Service Account.
+- **No silent privilege escalation:** When a Service Account is active and lacks access to a vault or Environment, `agy-1pass` never silently falls back to whole-account `DesktopAuth` (Service Account vault permissions are fixed at creation and cannot touch Personal/Private vaults). Instruct the user either to place dev secrets in a vault granted to the Service Account (e.g., a dedicated `Agent-Dev` vault) or switch to `agy-1pass policy set-auth-mode desktop` if DesktopAuth is intended.
+- **Policy path & workspace scoping:** When `PLUGIN_DATA` is unset in a standalone terminal, `agy-1pass` automatically detects a globally installed Antigravity plugin (`~/.gemini/config/plugins/agy-1pass`) and targets `~/.gemini/antigravity/plugin_data/agy-1pass/policy.json` (pass `--policy <path>` to override). Prefer **`--workspace <dir>`** for per-project isolation (longest canonical directory-prefix match inside `"workspaces"`; keep top-level allowlists empty for strict isolation, and key `allowedHosts` by exact `op://<vault_id>/<item_id>/<field>` ref when sharing a vault across repositories).
 
-When a tool reports that an account, vault, Environment, or egress host is not configured or allowlisted, give the user the exact CLI commands to inspect and approve access:
+When a tool reports that authentication, an account, vault, Environment, or egress host is not configured or allowlisted, give the user the exact CLI commands to inspect and approve access:
 
 ```bash
-# Check installation, 1Password Desktop IPC, active policy path, and workspace match
+# Check installation, 1Password Desktop IPC, auth mode/backend, active policy path, and workspace match
 agy-1pass doctor --workspace /path/to/repo
+agy-1pass auth status
 
 # Initialize policy.json (if not yet created)
 agy-1pass policy init
 
-# Interactively auto-detect and verify your 1Password Desktop Account ID (recommended — avoids curly apostrophe ’ vs ' mismatches)
+# DesktopAuth setup: interactively auto-detect and verify your 1Password Desktop Account ID (recommended — avoids curly apostrophe ’ vs ' mismatches)
 agy-1pass policy set-account
 # Or set manually (verified live with automatic ' ↔ ’ retry; --no-verify requires an explicit name/ID and cannot combine with --detect):
 # agy-1pass policy set-account "My Account" [--no-verify]
+
+# Service Account setup (for remote/headless sessions; NEVER pass token as a CLI arg — reads from hidden prompt or --stdin)
+agy-1pass auth set-service-account
+# Clear stored keyring key + service-account.enc:
+# agy-1pass auth clear-service-account
+
+# Switch global authMode (auto | service-account | desktop | desktop-first; rejects --workspace)
+agy-1pass policy set-auth-mode auto
 
 # Allowlist a vault and/or Environment strictly for one workspace (omit --workspace for global)
 agy-1pass policy --workspace /path/to/repo allow-vault Dev
@@ -117,4 +132,4 @@ agy-1pass policy --workspace /path/to/repo allow-host OPENAI_API_KEY api.openai.
 agy-1pass policy --workspace /path/to/repo show
 ```
 
-After the user approves the policy change, retry the original `agy-1pass_broker` tool call.
+After the user approves the policy or auth change, retry the original `agy-1pass_broker` tool call.

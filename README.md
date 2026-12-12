@@ -10,15 +10,15 @@ A native **Google Antigravity** plugin providing secretless 1Password integratio
    - **6 tools on Windows** (`authenticate`, `list_environments`, `list_secrets`, `create_environment`, `rename_environment`, `append_secrets`).
    - **8 tools on macOS, Linux, and WSL** (adds `create_local_env_file` and `list_local_env_files` for in-memory UNIX FIFO `.env` mounts).
 2. **Local Secretless Go Broker (`agy-1pass_broker`)** — Runs `agy-1pass mcp` over `stdio` on the host using the official `onepassword-sdk-go` and `modelcontextprotocol/go-sdk`. Exposes **zero raw-secret retrieval tools**; all 7 tools accept an optional `project_dir` for per-workspace policy scoping:
-   - `inspect_manifest` — Inspects a workspace's `agy-1pass.json` (+ optional gitignored `agy-1pass.local.json`), reports `matched_workspace`, and compares declared aliases/hosts against your out-of-workspace `policy.json`.
+   - `inspect_manifest` — Inspects a workspace's `agy-1pass.json` (+ optional gitignored `agy-1pass.local.json`), reports `matched_workspace`, authentication status (`auth_mode`, `effective_auth_backend`, `service_account_configured` — boolean only, never token values), and compares declared aliases/hosts against your out-of-workspace `policy.json`.
    - `list_environments` / `list_environment_secrets` — Lists allowlisted Environments and variable *names only* (`reveal=false`).
    - `search_secrets` — Searches allowlisted vaults (optional `query`, `category`, `domain`, `include_fields`, `limit` [default 25, max 50]) and returns metadata + `tags` only (all field values, notes, and TOTP codes stripped in-process).
    - `find_login_hint` — Returns non-secret `{vault_title, item_title, url}` reminders for Antigravity's pause-and-resume browser login handoff.
    - `authenticated_http` — Requires ≥ 1 non-empty `{{ALIAS}}` or `{{op://...}}` placeholder in non-`Host` HTTPS request headers, enforces out-of-workspace host allowlists (exact hosts + strict single-level `*.example.com`), DNS-pinned SSRF protection, `Proxy: nil`, disabled redirects, 256 KiB cap, 30s/120s timeout, and multi-encoding response scrubbing.
    - `run_with_secrets` — Requires ≥ 1 secret (`ALIAS`, `op://...`, `NAME=ALIAS`, or `NAME=op://...`) or allowlisted `environment`, injects secrets directly into child process memory (no shell wrapper, no `.env` file on disk), strips inherited parent `OP_*` auth vars, caps stdout/stderr at 256 KiB each (60s/300s timeout), and multi-encoding scrubs outputs.
 3. **Fast `PreToolUse` Guardrail Hook (`hooks.json`)** — Runs `agy-1pass hook` (pure Go stdlib, zero SDK imports, ~5–15 ms startup) on `run_command`, `read_file`, and `view_file`:
-   - **Denies** reads of `.env`/`.env.*` (allowing safe templates `.env.example`, `.env.sample`, `.env.template`, `.env.op`, `.env.dist`), private keys (`*.pem`, `*.key`, `id_rsa`, `id_ed25519`, etc.), and credential files (`.git-credentials`, `.netrc`, `.npmrc`, `credentials.json`, etc.).
-   - **Denies** `op read`, `op item get`, `--reveal`, `--no-masking`, `OP_RUN_NO_MASKING`, and shell file-reading commands (`cat`, `head`, `tail`, `type`, `Get-Content`/`gc`, `more`, `less`, `bat`, `tac`, `nl`, including nested shells and subshells) targeting `.env*`, private keys, or credential files (e.g., `cat ~/.ssh/id_rsa`).
+   - **Denies** reads of `.env`/`.env.*` (allowing safe templates `.env.example`, `.env.sample`, `.env.template`, `.env.op`, `.env.dist`), private keys (`*.pem`, `*.key`, `id_rsa`, `id_ed25519`, etc.), credential files (`.git-credentials`, `.netrc`, `.npmrc`, `credentials.json`, etc.), and `service-account.enc`.
+   - **Denies** `op read`, `op item get`, `--reveal`, `--no-masking`, `OP_RUN_NO_MASKING`, and shell file-reading commands (`cat`, `head`, `tail`, `type`, `Get-Content`/`gc`, `more`, `less`, `bat`, `tac`, `nl`, including nested shells and subshells) targeting `.env*`, private keys, credential files, or `service-account.enc` (e.g., `cat ~/.ssh/id_rsa`).
    - **Forces interactive confirmation (`force_ask`)** on `op run` and `op inject`, and emits `{"decision":"allow"}` for all permitted calls.
 4. **Rules & Progressive-Disclosure Skills** — Always-on security invariants in [`rules/AGENTS.md`](rules/AGENTS.md) plus dedicated workflows in [`skills/1password-environments/SKILL.md`](skills/1password-environments/SKILL.md) and [`skills/1password-secrets/SKILL.md`](skills/1password-secrets/SKILL.md).
 
@@ -27,7 +27,7 @@ A native **Google Antigravity** plugin providing secretless 1Password integratio
 1. **1Password Desktop App** (signed in and unlocked):
    - Enable **Settings > Developer > Integrate with MCP clients** (required for `1password-mcp`; on macOS 27+, also grant *"Data shared by 1Password"* under **System Settings > Privacy & Security > Files & Folders**).
    - Enable **Settings > Developer > Integrate with other apps** (enables local Desktop App IPC integration used by `onepassword-sdk-go` via Windows Hello, Touch ID, or Linux PolKit).
-   - *(Optional headless fallback)*: Set `OP_SERVICE_ACCOUNT_TOKEN` to authenticate via a scoped 1Password Service Account instead of Desktop App integration.
+   - *(Optional remote / headless auth)*: Store a scoped 1Password Service Account token encrypted via `agy-1pass auth set-service-account` (OS keyring + AES-256-GCM envelope) or set `OP_SERVICE_ACCOUNT_TOKEN` (headless Linux/CI fallback).
 2. **Go 1.25+** (`go.mod` pins `go 1.27.5`) — only needed if building from source instead of installing a pre-built GitHub Release.
 
 ## Installing from GitHub Releases (Pre-Built Binaries)
@@ -135,6 +135,40 @@ agy-1pass policy --workspace /path/to/my-app show
 
 See [`examples/policy.example.json`](examples/policy.example.json) for the full policy schema (including `"workspaces"`).
 
+### Authentication Modes & Service Account Storage (Remote / Headless Support)
+
+`agy-1pass` supports both **1Password Desktop App integration** (Windows Hello / Touch ID / PolKit) and **scoped 1Password Service Accounts** (ideal for remote/headless sessions when the desktop screen is locked), controlled by `authMode` in `policy.json` (policy-file global; `--workspace` is rejected):
+
+| `authMode` | Resolution Order | Best For |
+| :--- | :--- | :--- |
+| **`auto`** *(default, or omitted)* | **Service Account > DesktopAuth** | Seamlessly uses a stored/env Service Account token when configured (avoiding locked-screen Windows Hello hangs during remote sessions), while keeping DesktopAuth-only setups 100% unchanged. |
+| **`service-account`** | **Service Account only** | Strictly headless/scoped operation; fails closed if missing or revoked and never touches 1Password Desktop IPC. |
+| **`desktop`** | **DesktopAuth only** | Ignores any stored or env Service Account token so you can switch back to Windows Hello / Touch ID at your desk without deleting your stored token. |
+| **`desktop-first`** | **DesktopAuth > Service Account** | Prefer interactive DesktopAuth when configured, falling back to Service Account only if no Desktop account is configured. |
+
+- **No silent privilege escalation:** When a Service Account is active (including in `auto` mode), vault or Environment permission/not-found errors **never** silently escalate to whole-account `DesktopAuth`. Instead, `agy-1pass` fails cleanly with an actionable hint explaining that the active Service Account cannot access that vault/Environment and suggesting `agy-1pass policy set-auth-mode desktop` if DesktopAuth is intended.
+- **Cross-platform OS keyring + AES-256-GCM envelope storage (`agy-1pass auth`):**
+  - Run `agy-1pass auth set-service-account` (or pipe with `--stdin`; pass `--no-verify` to skip live connectivity validation). Positional token arguments are **strictly rejected** so tokens never appear in process lists or shell history.
+  - `agy-1pass` reads the token from a hidden TTY prompt (`golang.org/x/term`) or `--stdin`, validates the `ops_` prefix and live connectivity, generates a random 32-byte key + random 12-byte nonce (`crypto/rand`), and encrypts the token using **AES-256-GCM** with policy-directory-bound AAD into `service-account.enc` (`0600`) alongside `policy.json`. **Only the random 32-byte key** (~44–64 bytes) is stored in the native OS keyring (Windows Credential Manager, macOS Keychain, Linux Secret Service — pure Go via `go-keyring`, zero CGO, safely below Windows Credential Manager's 2,560-byte blob limit).
+  - `service-account.enc` is blocked by the `PreToolUse` hook (`read_file`/`view_file` and shell readers) and ignored by `.gitignore` (`*.enc`, `service-account.enc`).
+  - **Token source precedence:** **OS keyring envelope (`service-account.enc`) > `OP_SERVICE_ACCOUNT_TOKEN` env var** (headless Linux/CI fallback). If `service-account.enc` exists but its keyring key is missing or the envelope is tampered/corrupted, `agy-1pass` **fails closed**. Any active Service Account token is scrubbed from SDK/broker errors and outputs, and `run_with_secrets` strips `OP_SERVICE_ACCOUNT_TOKEN` from child processes.
+  - Use `agy-1pass auth status` (and `agy-1pass doctor`) to inspect `authMode`, effective backend, and Service Account status (`configured (OS keyring)` / `configured (OP_SERVICE_ACCOUNT_TOKEN env)` / `not configured`) — **never prints token values or prefixes**. Use `agy-1pass auth clear-service-account` to remove both the keyring key and `service-account.enc`.
+- **Dedicated `Agent-Dev` Vault Tip:** Because 1Password Service Account vault permissions are fixed at creation (and cannot access Personal/Private vaults), create a dedicated dev vault (e.g., `Agent-Dev`) and/or dev Environments when minting your Service Account token. You can then move development secrets into or out of `Agent-Dev` anytime without recreating the Service Account, and revoke the token immediately from your phone on `1password.com` if needed.
+
+```bash
+# Store a Service Account token securely (hidden prompt; never pass token as an argument)
+agy-1pass auth set-service-account
+agy-1pass auth status
+
+# Switch auth mode anytime without deleting your stored token:
+agy-1pass policy set-auth-mode desktop           # use Windows Hello / Touch ID at your desk
+agy-1pass policy set-auth-mode auto              # prefer Service Account when configured (default)
+agy-1pass policy set-auth-mode service-account   # headless Service Account only
+
+# Remove stored keyring key + service-account.enc:
+agy-1pass auth clear-service-account
+```
+
 ### Declaring Project Aliases (`agy-1pass.json`)
 
 Optionally commit a non-secret `agy-1pass.json` manifest at the root of a project (see [`examples/agy-1pass.example.json`](examples/agy-1pass.example.json)), with optional gitignored personal overrides in `agy-1pass.local.json`:
@@ -162,11 +196,11 @@ No local tool can turn a hostile local subprocess into a hardware enclave. `agy-
 | **`authenticated_http`** | **Strongest** | Secret never enters LLM context, never enters a child process, never touches disk. Requires ≥ 1 non-empty `{{...}}` placeholder in non-`Host` headers; enforces HTTPS-only, `Proxy: nil`, out-of-workspace `policy.json` host allowlist (exact hosts + strict single-level `*.example.com`; rejects `*` and `*.com`), `Host` override blocking, DNS-pinned SSRF blocking (loopback, RFC1918, link-local / cloud metadata `169.254.169.254`, CGNAT, IPv4-mapped IPv6), disabled 3xx redirects, 256 KiB response cap (30s default / 120s max timeout), and multi-encoding scrubbing on responses and errors. | Cannot stop a compromised remote API server that you explicitly allowlisted from misusing credentials sent to it. Multi-encoding scrubbing skips secrets shorter than 4 bytes to prevent false-positive corruption. |
 | **`run_with_secrets`** | **Practical (Process-Scoped)** | Requires ≥ 1 secret or `environment`; direct `exec.CommandContext` (no shell wrapper); blocks direct env-dumpers (`env`, `printenv`, `set`, `op read`, etc.); strips inherited parent `OP_SERVICE_ACCOUNT_TOKEN`, `OP_CONNECT_TOKEN`, `OP_CONNECT_HOST`, `OP_RUN_NO_MASKING`, and `OP_SESSION_*`; injects secrets into child memory only; caps `stdout`/`stderr` at 256 KiB each (60s default / 300s max timeout) and scrubs raw, base64, URL-encoded, hex, and JSON-escaped secret variants (≥ 4 bytes). Works natively on Windows, macOS, and Linux. | Code executing *inside* the child process has access to its own environment variables and could exfiltrate them over the network or via custom encodings if the command itself is untrusted. Prefer `authenticated_http` for API calls and run only trusted commands/tests. |
 | **Website login (`find_login_hint` + pause-and-resume)** | **Human-in-the-Loop** | Passwords, passkeys, and TOTP codes never enter LLM context or browser automation tools. `find_login_hint` returns only `{vault_title, item_title, url}` while the user signs in directly. | Requires manual user sign-in step (intentional). |
-| **`PreToolUse` hook (`agy-1pass hook`)** | **Defense-in-Depth Guardrail** | Blocks accidental `.env*`/private-key/credential file reads (including shell readers like `cat`, `Get-Content`, etc., and nested shells) and `op read`/`op item get`/`--reveal`/`--no-masking` commands; enforces `force_ask` on `op run`/`op inject`; emits `{"decision":"allow"}` for permitted calls. | Per Antigravity's hook contract, user/workspace `PreToolUse` hooks **fail open** if the hook binary is missing or crashes — keep `agy-1pass` on `PATH` and verify with `agy-1pass doctor`. |
+| **`PreToolUse` hook (`agy-1pass hook`)** | **Defense-in-Depth Guardrail** | Blocks accidental `.env*`/private-key/credential file and `service-account.enc` reads (including shell readers like `cat`, `Get-Content`, etc., and nested shells) and `op read`/`op item get`/`--reveal`/`--no-masking` commands; enforces `force_ask` on `op run`/`op inject`; emits `{"decision":"allow"}` for permitted calls. | Per Antigravity's hook contract, user/workspace `PreToolUse` hooks **fail open** if the hook binary is missing or crashes — keep `agy-1pass` on `PATH` and verify with `agy-1pass doctor`. |
 
 ### Additional Notes
 
-- **1Password Desktop App Auth scope:** 1Password Desktop App integration authorizes the local `agy-1pass` process for the unlocked account for up to 10 minutes of inactivity (or until 1Password locks). `agy-1pass` enforces its own default-deny out-of-workspace `policy.json` vault and Environment allowlists in-process on every tool call so the agent can never enumerate or use unapproved vaults. For stricter vault-level isolation at the 1Password layer itself, use a scoped Service Account (`OP_SERVICE_ACCOUNT_TOKEN`).
+- **1Password Desktop App Auth vs. Service Account scope:** 1Password Desktop App integration authorizes the local `agy-1pass` process for the unlocked account for up to 10 minutes of inactivity (or until 1Password locks). `agy-1pass` enforces its own default-deny out-of-workspace `policy.json` vault and Environment allowlists in-process on every tool call so the agent can never enumerate or use unapproved vaults. For stricter vault-level isolation at the 1Password layer itself (and unattended remote sessions), store a scoped Service Account via `agy-1pass auth set-service-account` (or `OP_SERVICE_ACCOUNT_TOKEN`) — active Service Account tokens are scrubbed from broker errors/outputs and never silently escalate to DesktopAuth.
 - **Windows vs. macOS / Linux / WSL:** 1Password's local `.env` FIFO mounts (`create_local_env_file` and `list_local_env_files` in `1password-mcp`) rely on UNIX named pipes and are exposed on macOS, Linux, and WSL only (Windows `1password-mcp` exposes the 6 Environment management tools). On native Windows, use `agy-1pass`'s `run_with_secrets` (with `"environment": "..."` and `"project_dir": "..."`) for first-class Environment injection with Windows Hello and zero `.env` files on disk.
 
 ## CLI Reference
@@ -175,14 +209,18 @@ No local tool can turn a hostile local subprocess into a hardware enclave. `agy-
 | :--- | :--- |
 | `agy-1pass mcp [--policy <path>]` | Start the `agy-1pass_broker` stdio MCP server (logs strictly to `stderr`). |
 | `agy-1pass hook` | Run the Antigravity `PreToolUse` guardrail hook reading camelCase JSON on `stdin` and writing `{"decision":"allow"\|"deny"\|"force_ask",...}` on `stdout`. |
-| `agy-1pass policy [--policy <path>] [--workspace <dir>] show` | Display the active policy path, global allowlists, and configured workspaces (or effective merged policy for `--workspace`). Never prints secret values. |
+| `agy-1pass auth [--policy <path>] set-service-account [--stdin] [--no-verify]` | Store a 1Password Service Account token encrypted with AES-256-GCM (`service-account.enc`) + OS keyring key (reads hidden TTY prompt or `--stdin`; rejects positional args). |
+| `agy-1pass auth [--policy <path>] clear-service-account` | Idempotently remove the OS keyring key and `service-account.enc`. |
+| `agy-1pass auth [--policy <path>] status` | Display `authMode`, effective backend, and Service Account configuration status (never prints token values or prefixes). |
+| `agy-1pass policy [--policy <path>] [--workspace <dir>] show` | Display the active policy path, `authMode`, global allowlists, and configured workspaces (or effective merged policy for `--workspace`). Never prints secret values. |
 | `agy-1pass policy [--policy <path>] init` | Create an empty default-deny `policy.json` if missing (`--workspace` not allowed). |
+| `agy-1pass policy [--policy <path>] set-auth-mode <auto\|service-account\|desktop\|desktop-first>` | Set policy-file global `authMode` (`--workspace` not allowed). |
 | `agy-1pass policy [--policy <path>] set-account [--detect]` | Interactively auto-detect and verify your global 1Password Desktop Account ID (`--workspace` and `--no-verify` not allowed). |
 | `agy-1pass policy [--policy <path>] set-account <name-or-id> [--no-verify]` | Validate and set a specific global `defaultAccount` (automatic `'` ↔ `’` retry; `--no-verify` skips live verification; `--workspace` not allowed). |
 | `agy-1pass policy [--policy <path>] [--workspace <dir>] allow-vault <id-or-name>` | Add a vault ID or name to global or workspace `allowedVaults`. |
 | `agy-1pass policy [--policy <path>] [--workspace <dir>] allow-env <id-or-name>` | Add an Environment ID or name to global or workspace `allowedEnvironments`. |
 | `agy-1pass policy [--policy <path>] [--workspace <dir>] allow-host <alias-or-ref> <hostname>` | Approve an exact hostname or strict single-level `*.example.com` pattern for an alias or `op://` ref (global or workspace). |
-| `agy-1pass doctor [--policy <path>] [--workspace <dir>]` | Read-only health check (OS/arch, Go version, `1password-mcp`, native SDK IPC library, active policy path + resolution source, workspace count / matched workspace). |
+| `agy-1pass doctor [--policy <path>] [--workspace <dir>]` | Read-only health check (OS/arch, Go version, `1password-mcp`, native SDK IPC library, `authMode`/effective backend/Service Account status, active policy path + resolution source, workspace count / matched workspace). |
 | `agy-1pass version` | Print `agy-1pass` version information. |
 
 ## CI & Cutting a Release (Maintainers)

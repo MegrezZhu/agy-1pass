@@ -22,10 +22,13 @@ import (
 	"time"
 	"unicode"
 
+	"golang.org/x/term"
+
 	"agy-1pass/internal/hook"
 	"agy-1pass/internal/mcpserver"
 	"agy-1pass/internal/opclient"
 	"agy-1pass/internal/policy"
+	"agy-1pass/internal/tokenstore"
 )
 
 // version is the build version of agy-1pass (overridden at release time via -ldflags "-X main.version=...").
@@ -33,12 +36,14 @@ var version = "0.1.0"
 
 const internalVerifySubcommand = "__verify-desktop-account"
 
-// cliDeps groups external 1Password detection/validation hooks for deterministic CLI tests.
+// cliDeps groups external 1Password detection/validation/keyring hooks for deterministic CLI tests.
 type cliDeps struct {
 	detectViaMCP      func(ctx context.Context) (*opclient.DetectedAccount, error)
 	detectViaOPCLI    func(ctx context.Context) ([]opclient.DetectedAccount, error)
 	validateAccount   opclient.ValidateFunc
 	retryValidateAcct opclient.ValidateFunc
+	validateSAToken   func(ctx context.Context, token string) error
+	keyring           tokenstore.Keyring
 }
 
 func defaultCLIDeps() cliDeps {
@@ -47,6 +52,8 @@ func defaultCLIDeps() cliDeps {
 		detectViaOPCLI:    opclient.DetectAccountsViaOPCLI,
 		validateAccount:   opclient.ValidateDesktopAccount,
 		retryValidateAcct: validateDesktopAccountInSubprocess,
+		validateSAToken:   opclient.ValidateServiceAccountToken,
+		keyring:           nil, // defaults to tokenstore.OSKeyring
 	}
 }
 
@@ -123,12 +130,23 @@ func runWithDeps(args []string, stdin io.Reader, stdout, stderr io.Writer, deps 
 		}
 		return 0
 
+	case "auth":
+		if workspaceDir != "" {
+			fmt.Fprintln(stderr, "agy-1pass auth error: --workspace is not supported on auth (authentication settings are global across the policy file)")
+			return 2
+		}
+		if err := runAuth(rest[1:], explicitPolicy, stdin, stdout, stderr, deps); err != nil {
+			fmt.Fprintf(stderr, "agy-1pass auth error: %v\n", err)
+			return 1
+		}
+		return 0
+
 	case "doctor":
 		if len(rest) > 1 {
 			fmt.Fprintf(stderr, "agy-1pass doctor error: unexpected argument %q\n", rest[1])
 			return 2
 		}
-		if err := runDoctor(explicitPolicy, workspaceDir, stdout); err != nil {
+		if err := runDoctor(explicitPolicy, workspaceDir, stdout, deps); err != nil {
 			fmt.Fprintf(stderr, "agy-1pass doctor error: %v\n", err)
 			return 1
 		}
@@ -198,13 +216,28 @@ func runMCP(explicitPolicy string, stderr io.Writer) error {
 	log.SetOutput(stderr)
 
 	policyPath, _ := policy.ResolvePolicyPath(explicitPolicy)
+	store := tokenstore.New(policyPath, nil)
 	client := opclient.NewSDKClient(opclient.AuthConfig{
+		AuthModeFunc: func() string {
+			pol, err := policy.LoadPolicy(policyPath)
+			if err != nil {
+				return ""
+			}
+			return pol.AuthMode
+		},
 		AccountNameFunc: func() string {
 			pol, err := policy.LoadPolicy(policyPath)
 			if err != nil {
 				return ""
 			}
 			return pol.DefaultAccount
+		},
+		ServiceAccountTokenFunc: func() (string, string, error) {
+			tok, err := store.Get()
+			if err != nil {
+				return "", "", err
+			}
+			return tok, "OS keyring", nil
 		},
 		IntegrationName:    opclient.DefaultIntegrationName,
 		IntegrationVersion: version,
@@ -246,6 +279,7 @@ func runPolicy(args []string, explicitPolicy, workspaceDir string, stdin io.Read
 		if !exists {
 			status = "not initialized (default-deny)"
 		}
+		authStatus := opclient.InspectAuthStatus(pol, tokenstore.New(policyPath, deps.keyring).Exists(), os.Getenv)
 		if workspaceDir != "" {
 			normWS, err := policy.NormalizeWorkspacePath(workspaceDir)
 			if err != nil {
@@ -260,14 +294,14 @@ func runPolicy(args []string, explicitPolicy, workspaceDir string, stdin io.Read
 			if matchLabel == "" {
 				matchLabel = "(none - global allowlists only)"
 			}
-			fmt.Fprintf(stdout, "Policy path: %s (%s; source: %s)\nWorkspace:   %s (matched: %s)\nEffective policy:\n%s\n", policyPath, status, policySource, normWS, matchLabel, string(data))
+			fmt.Fprintf(stdout, "Policy path: %s (%s; source: %s)\nAuth:        mode=%s, effective=%s, service-account=%s\nWorkspace:   %s (matched: %s)\nEffective policy:\n%s\n", policyPath, status, policySource, authStatus.AuthMode, authStatus.EffectiveBackend, formatSAStatus(authStatus), normWS, matchLabel, string(data))
 			return nil
 		}
 		data, err := json.MarshalIndent(pol, "", "  ")
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(stdout, "Policy path: %s (%s; source: %s)\n%s\n", policyPath, status, policySource, string(data))
+		fmt.Fprintf(stdout, "Policy path: %s (%s; source: %s)\nAuth:        mode=%s, effective=%s, service-account=%s\n%s\n", policyPath, status, policySource, authStatus.AuthMode, authStatus.EffectiveBackend, formatSAStatus(authStatus), string(data))
 		return nil
 
 	case "init":
@@ -297,6 +331,28 @@ func runPolicy(args []string, explicitPolicy, workspaceDir string, stdin io.Read
 			return errors.New("--workspace is not supported on set-account: defaultAccount is global across the policy file")
 		}
 		return runPolicySetAccount(args[1:], policyPath, stdin, stdout, stderr, deps)
+
+	case "set-auth-mode":
+		if workspaceDir != "" {
+			return errors.New("--workspace is not supported on set-auth-mode: authMode is global across the policy file")
+		}
+		if len(args) != 2 || strings.TrimSpace(args[1]) == "" {
+			return errors.New("usage: agy-1pass policy [--policy <path>] set-auth-mode <auto|service-account|desktop|desktop-first>")
+		}
+		normMode, err := policy.NormalizeAuthMode(args[1])
+		if err != nil {
+			return err
+		}
+		pol, err := policy.LoadPolicy(policyPath)
+		if err != nil {
+			return err
+		}
+		pol.AuthMode = normMode
+		if err := policy.SavePolicy(policyPath, pol); err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "Set authMode=%q in %s\n", normMode, policyPath)
+		return nil
 
 	case "allow-vault":
 		if len(args) != 2 || strings.TrimSpace(args[1]) == "" {
@@ -636,7 +692,140 @@ func validateDesktopAccountInSubprocess(ctx context.Context, account string) err
 	return nil
 }
 
-func runDoctor(explicitPolicy, workspaceDir string, stdout io.Writer) error {
+func runAuth(args []string, explicitPolicy string, stdin io.Reader, stdout, stderr io.Writer, deps cliDeps) error {
+	if len(args) == 0 {
+		printAuthUsage(stderr)
+		return errors.New("missing auth subcommand")
+	}
+	policyPath, policySource := policy.ResolvePolicyPath(explicitPolicy)
+	store := tokenstore.New(policyPath, deps.keyring)
+
+	switch args[0] {
+	case "set-service-account":
+		var useStdin bool
+		var noVerify bool
+		for _, a := range args[1:] {
+			switch a {
+			case "--stdin":
+				useStdin = true
+			case "--no-verify":
+				noVerify = true
+			default:
+				if strings.HasPrefix(a, "-") {
+					return fmt.Errorf("unknown flag for set-service-account: %q (supported: --stdin, --no-verify, --policy <path>)", a)
+				}
+				return errors.New(
+					"refusing Service Account token as a CLI argument (CLI arguments are visible in OS process lists and shell history). " +
+						"Run `agy-1pass auth set-service-account` for a hidden prompt or pipe the token via `--stdin`",
+				)
+			}
+		}
+
+		rawBytes, err := readHiddenOrStdinSecret(stdin, stderr, useStdin, "Enter 1Password Service Account token (input hidden): ")
+		if err != nil {
+			return err
+		}
+		defer tokenstore.WipeBytes(rawBytes)
+
+		token, err := opclient.ValidateServiceAccountTokenFormat(string(rawBytes))
+		if err != nil {
+			return err
+		}
+
+		if !noVerify {
+			validateSA := deps.validateSAToken
+			if validateSA == nil {
+				validateSA = opclient.ValidateServiceAccountToken
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			if err := validateSA(ctx, token); err != nil {
+				return err
+			}
+		}
+
+		if err := store.Set(token); err != nil {
+			return err
+		}
+		if noVerify {
+			fmt.Fprintf(stdout, "Stored encrypted Service Account token envelope at %s (decryption key stored in OS keyring; verification skipped via --no-verify)\n", store.EnvelopePath())
+		} else {
+			fmt.Fprintf(stdout, "Verified and stored encrypted Service Account token envelope at %s (decryption key stored in OS keyring)\n", store.EnvelopePath())
+		}
+		return nil
+
+	case "clear-service-account":
+		if len(args) > 1 {
+			return fmt.Errorf("unexpected argument %q for clear-service-account", args[1])
+		}
+		if err := store.Clear(); err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "Cleared stored Service Account token envelope (%s) and OS keyring decryption key\n", store.EnvelopePath())
+		return nil
+
+	case "status":
+		if len(args) > 1 {
+			return fmt.Errorf("unexpected argument %q for auth status", args[1])
+		}
+		pol, err := policy.LoadPolicy(policyPath)
+		if err != nil {
+			return fmt.Errorf("failed to load policy %q (fail-closed): %w", policyPath, err)
+		}
+		st := opclient.InspectAuthStatus(pol, store.Exists(), os.Getenv)
+		fmt.Fprintf(stdout, "Policy path:       %s (%s)\n", policyPath, policySource)
+		fmt.Fprintf(stdout, "Auth mode:         %s\n", st.AuthMode)
+		fmt.Fprintf(stdout, "Effective backend: %s\n", st.EffectiveBackend)
+		fmt.Fprintf(stdout, "Service account:   %s\n", formatSAStatus(st))
+		if pol.DefaultAccount != "" {
+			fmt.Fprintf(stdout, "Desktop account:   configured (%s)\n", pol.DefaultAccount)
+		} else if envAcct := strings.TrimSpace(os.Getenv(opclient.EnvAccountName)); envAcct != "" {
+			fmt.Fprintf(stdout, "Desktop account:   configured (%s via %s)\n", envAcct, opclient.EnvAccountName)
+		} else {
+			fmt.Fprintf(stdout, "Desktop account:   not configured\n")
+		}
+		return nil
+
+	case "help", "--help", "-h":
+		printAuthUsage(stdout)
+		return nil
+
+	default:
+		printAuthUsage(stderr)
+		return fmt.Errorf("unknown auth subcommand: %q", args[0])
+	}
+}
+
+func readHiddenOrStdinSecret(stdin io.Reader, stderr io.Writer, forceStdin bool, prompt string) ([]byte, error) {
+	if !forceStdin {
+		if f, ok := stdin.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
+			fmt.Fprint(stderr, prompt)
+			b, err := term.ReadPassword(int(f.Fd()))
+			fmt.Fprintln(stderr)
+			if err != nil {
+				return nil, fmt.Errorf("read hidden token: %w", err)
+			}
+			return b, nil
+		}
+	}
+	if stdin == nil {
+		return nil, errors.New("stdin is nil")
+	}
+	b, err := io.ReadAll(io.LimitReader(stdin, 64*1024))
+	if err != nil {
+		return nil, fmt.Errorf("read token from stdin: %w", err)
+	}
+	return b, nil
+}
+
+func formatSAStatus(st opclient.AuthStatus) string {
+	if st.ServiceAccountConfigured {
+		return fmt.Sprintf("configured (%s)", st.ServiceAccountSource)
+	}
+	return "not configured"
+}
+
+func runDoctor(explicitPolicy, workspaceDir string, stdout io.Writer, deps cliDeps) error {
 	fmt.Fprintf(stdout, "agy-1pass doctor (read-only)\n")
 	fmt.Fprintf(stdout, "----------------------------\n")
 	fmt.Fprintf(stdout, "Version:      %s\n", version)
@@ -680,6 +869,10 @@ func runDoctor(explicitPolicy, workspaceDir string, stdout io.Writer) error {
 	}
 
 	if pol != nil {
+		authStatus := opclient.InspectAuthStatus(pol, tokenstore.New(policyPath, deps.keyring).Exists(), os.Getenv)
+		fmt.Fprintf(stdout, "Auth mode:    %s\n", authStatus.AuthMode)
+		fmt.Fprintf(stdout, "Eff backend:  %s\n", authStatus.EffectiveBackend)
+		fmt.Fprintf(stdout, "Service acct: %s\n", formatSAStatus(authStatus))
 		if pol.DefaultAccount != "" {
 			fmt.Fprintf(stdout, "Default acct: %s\n", pol.DefaultAccount)
 		} else {
@@ -828,6 +1021,7 @@ Usage:
 Commands:
   mcp                         Start the stdio MCP secretless broker server (logs to stderr)
   hook                        Run Antigravity PreToolUse guardrail (reads stdin JSON, writes stdout JSON)
+  auth <subcommand> [args]    Manage OS-keyring-encrypted 1Password Service Account token & auth status
   policy <subcommand> [args]  Inspect or update local default-deny policy.json
   doctor                      Read-only environment, IPC library, and policy health check
   version                     Print version string
@@ -838,10 +1032,19 @@ Global Flags:
 `, version)
 }
 
+func printAuthUsage(w io.Writer) {
+	fmt.Fprintf(w, `Usage:
+  agy-1pass auth [--policy <path>] set-service-account [--stdin] [--no-verify]
+  agy-1pass auth [--policy <path>] clear-service-account
+  agy-1pass auth [--policy <path>] status
+`)
+}
+
 func printPolicyUsage(w io.Writer) {
 	fmt.Fprintf(w, `Usage:
   agy-1pass policy [--policy <path>] [--workspace <dir>] show
   agy-1pass policy [--policy <path>] init
+  agy-1pass policy [--policy <path>] set-auth-mode <auto|service-account|desktop|desktop-first>
   agy-1pass policy [--policy <path>] set-account [--detect]
   agy-1pass policy [--policy <path>] set-account [--no-verify] <account-name-or-id>
   agy-1pass policy [--policy <path>] [--workspace <dir>] allow-vault <vault-id-or-name>

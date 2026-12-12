@@ -46,6 +46,8 @@ func TestEvaluateFileRead(t *testing.T) {
 		{name: "deny credentials.json", toolName: "read_file", args: map[string]any{"Path": `E:\proj\credentials.json`}, wantDec: DecisionDeny},
 		{name: "deny service-account.json", toolName: "read_file", args: map[string]any{"Path": "service-account.json"}, wantDec: DecisionDeny},
 		{name: "deny service-account-prod.json", toolName: "read_file", args: map[string]any{"Path": "/secrets/service-account-prod.json"}, wantDec: DecisionDeny},
+		{name: "deny service-account.enc", toolName: "read_file", args: map[string]any{"Path": `C:\Users\alice\.gemini\antigravity\plugin_data\agy-1pass\service-account.enc`}, wantDec: DecisionDeny},
+		{name: "deny view_file service-account.enc", toolName: "view_file", args: map[string]any{"AbsolutePath": "/home/alice/.gemini/antigravity/plugin_data/agy-1pass/service-account.enc"}, wantDec: DecisionDeny},
 
 		// Allowed normal & public key files
 		{name: "allow id_rsa.pub", toolName: "read_file", args: map[string]any{"Path": "/home/alice/.ssh/id_rsa.pub"}, wantDec: DecisionAllow},
@@ -119,6 +121,8 @@ func TestEvaluateRunCommand(t *testing.T) {
 		{name: "cmd /c type .env", argKey: "CommandLine", cmdLine: `cmd /c type .env`, wantDec: DecisionDeny},
 		{name: "powershell -Command Get-Content .env", argKey: "CommandLine", cmdLine: `powershell -Command "Get-Content .env"`, wantDec: DecisionDeny},
 		{name: "cat id_rsa", argKey: "CommandLine", cmdLine: `cat ~/.ssh/id_rsa`, wantDec: DecisionDeny},
+		{name: "cat service-account.enc", argKey: "CommandLine", cmdLine: `cat ~/.gemini/antigravity/plugin_data/agy-1pass/service-account.enc`, wantDec: DecisionDeny},
+		{name: "Get-Content service-account.enc", argKey: "CommandLine", cmdLine: `Get-Content C:\Users\alice\.gemini\antigravity\plugin_data\agy-1pass\service-account.enc`, wantDec: DecisionDeny},
 
 		// Force ask on op run / op inject
 		{name: "op run force_ask", argKey: "CommandLine", cmdLine: `op run -- npm test`, wantDec: DecisionForceAsk},

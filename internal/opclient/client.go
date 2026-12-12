@@ -13,6 +13,10 @@ import (
 	"sync"
 
 	"github.com/1password/onepassword-sdk-go"
+
+	"agy-1pass/internal/policy"
+	"agy-1pass/internal/scrub"
+	"agy-1pass/internal/tokenstore"
 )
 
 const (
@@ -102,17 +106,99 @@ type Client interface {
 
 // AuthConfig configures lazy authentication for SDKClient.
 type AuthConfig struct {
+	// AuthMode is an optional static authMode override ("auto", "service-account", "desktop", "desktop-first").
+	AuthMode string
+	// AuthModeFunc dynamically supplies policy.AuthMode (e.g. from policy.json).
+	AuthModeFunc func() string
 	// AccountName is the static 1Password Desktop account name or UUID.
 	AccountName string
 	// AccountNameFunc dynamically supplies the 1Password Desktop account name
 	// (for example, from ${PLUGIN_DATA}/policy.json).
 	AccountNameFunc func() string
-	// ServiceAccountToken is an optional static fallback for headless service account auth.
+	// ServiceAccountToken is an optional static service account token.
 	ServiceAccountToken string
+	// ServiceAccountTokenFunc dynamically resolves a stored service account token
+	// (for example, from tokenstore OS keyring envelope). Return tokenstore.ErrNotFound
+	// when no token is stored; any other error fails closed.
+	ServiceAccountTokenFunc func() (token string, source string, err error)
 	// IntegrationName defaults to DefaultIntegrationName.
 	IntegrationName string
 	// IntegrationVersion defaults to DefaultIntegrationVersion.
 	IntegrationVersion string
+}
+
+// AuthStatus summarizes non-secret authentication configuration for diagnostics
+// (`agy-1pass auth status`, `agy-1pass doctor`, and `inspect_manifest`).
+type AuthStatus struct {
+	AuthMode                 string
+	EffectiveBackend         string // "service-account", "desktop", or "not configured"
+	ServiceAccountConfigured bool
+	ServiceAccountSource     string // "OS keyring", "OP_SERVICE_ACCOUNT_TOKEN env", or "not configured"
+	DesktopConfigured        bool
+}
+
+// InspectAuthStatus computes read-only auth configuration status without touching
+// the OS keyring or initializing the 1Password SDK. NEVER returns token values.
+func InspectAuthStatus(pol *policy.Policy, envelopeExists bool, getenv func(string) string) AuthStatus {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	rawMode := ""
+	defaultAcct := ""
+	if pol != nil {
+		rawMode = pol.AuthMode
+		defaultAcct = pol.DefaultAccount
+	}
+	mode, err := policy.NormalizeAuthMode(rawMode)
+	if err != nil {
+		mode = rawMode
+	}
+
+	saConfigured := false
+	saSource := "not configured"
+	if envelopeExists {
+		saConfigured = true
+		saSource = "OS keyring"
+	} else if strings.TrimSpace(getenv(EnvServiceAccountToken)) != "" {
+		saConfigured = true
+		saSource = EnvServiceAccountToken + " env"
+	}
+
+	desktopConfigured := strings.TrimSpace(defaultAcct) != "" || strings.TrimSpace(getenv(EnvAccountName)) != ""
+
+	effective := "not configured"
+	switch mode {
+	case policy.AuthModeAuto:
+		if saConfigured {
+			effective = "service-account"
+		} else if desktopConfigured {
+			effective = "desktop"
+		}
+	case policy.AuthModeServiceAccount:
+		if saConfigured {
+			effective = "service-account"
+		}
+	case policy.AuthModeDesktop:
+		if desktopConfigured {
+			effective = "desktop"
+		}
+	case policy.AuthModeDesktopFirst:
+		if desktopConfigured {
+			effective = "desktop"
+		} else if saConfigured {
+			effective = "service-account"
+		}
+	default:
+		effective = "invalid authMode"
+	}
+
+	return AuthStatus{
+		AuthMode:                 mode,
+		EffectiveBackend:         effective,
+		ServiceAccountConfigured: saConfigured,
+		ServiceAccountSource:     saSource,
+		DesktopConfigured:        desktopConfigured,
+	}
 }
 
 // AuthMode identifies which 1Password SDK authentication mode was selected.
@@ -125,8 +211,10 @@ const (
 
 type resolvedAuth struct {
 	mode               AuthMode
+	policyAuthMode     string
 	accountName        string
 	serviceToken       string
+	serviceTokenSource string
 	integrationName    string
 	integrationVersion string
 	cacheKey           string
@@ -149,9 +237,10 @@ type SDKClient struct {
 	factory backendFactory
 	getenv  func(string) string
 
-	mu       sync.Mutex
-	backend  sdkBackend
-	cacheKey string
+	mu            sync.Mutex
+	backend       sdkBackend
+	cacheKey      string
+	activeSAToken string
 }
 
 // NewSDKClient creates a lazily initialized 1Password SDK client.
@@ -162,6 +251,18 @@ func NewSDKClient(cfg AuthConfig) *SDKClient {
 		factory: defaultBackendFactory,
 		getenv:  os.Getenv,
 	}
+}
+
+// ActiveSecrets returns any active broker-internal credential (such as an active
+// Service Account token) so callers like mcpserver can scrub it from tool outputs and errors.
+func (c *SDKClient) ActiveSecrets() []string {
+	c.mu.Lock()
+	tok := c.activeSAToken
+	c.mu.Unlock()
+	if tok == "" {
+		return nil
+	}
+	return []string{tok}
 }
 
 func defaultBackendFactory(ctx context.Context, auth resolvedAuth) (sdkBackend, error) {
@@ -198,59 +299,150 @@ func (c *SDKClient) resolveAuth() (resolvedAuth, error) {
 		integrationVersion = DefaultIntegrationVersion
 	}
 
-	accountName := strings.TrimSpace(c.cfg.AccountName)
-	if accountName == "" && c.cfg.AccountNameFunc != nil {
-		accountName = strings.TrimSpace(c.cfg.AccountNameFunc())
+	rawMode := strings.TrimSpace(c.cfg.AuthMode)
+	if rawMode == "" && c.cfg.AuthModeFunc != nil {
+		rawMode = strings.TrimSpace(c.cfg.AuthModeFunc())
 	}
-	if accountName == "" {
-		accountName = strings.TrimSpace(getenv(EnvAccountName))
+	policyMode, err := policy.NormalizeAuthMode(rawMode)
+	if err != nil {
+		return resolvedAuth{}, err
 	}
 
-	if accountName != "" {
+	resolveDesktop := func() (resolvedAuth, bool) {
+		accountName := strings.TrimSpace(c.cfg.AccountName)
+		if accountName == "" && c.cfg.AccountNameFunc != nil {
+			accountName = strings.TrimSpace(c.cfg.AccountNameFunc())
+		}
+		if accountName == "" {
+			accountName = strings.TrimSpace(getenv(EnvAccountName))
+		}
+		if accountName == "" {
+			return resolvedAuth{}, false
+		}
 		return resolvedAuth{
 			mode:               AuthModeDesktop,
+			policyAuthMode:     policyMode,
 			accountName:        accountName,
 			integrationName:    integrationName,
 			integrationVersion: integrationVersion,
 			cacheKey:           "desktop:" + accountName,
-		}, nil
+		}, true
 	}
 
-	token := strings.TrimSpace(c.cfg.ServiceAccountToken)
-	if token == "" {
-		token = strings.TrimSpace(getenv(EnvServiceAccountToken))
-	}
-	if token != "" {
+	resolveSA := func() (resolvedAuth, bool, error) {
+		token := strings.TrimSpace(c.cfg.ServiceAccountToken)
+		source := "config"
+		if token == "" && c.cfg.ServiceAccountTokenFunc != nil {
+			t, src, err := c.cfg.ServiceAccountTokenFunc()
+			if err != nil && !errors.Is(err, tokenstore.ErrNotFound) && !errors.Is(err, os.ErrNotExist) {
+				// Fail closed if service-account.enc exists and cannot be decrypted!
+				return resolvedAuth{}, false, fmt.Errorf("failed to load stored Service Account token (fail-closed): %w", err)
+			}
+			if err == nil && strings.TrimSpace(t) != "" {
+				token = strings.TrimSpace(t)
+				if strings.TrimSpace(src) != "" {
+					source = strings.TrimSpace(src)
+				} else {
+					source = "OS keyring"
+				}
+			}
+		}
+		if token == "" {
+			if envTok := strings.TrimSpace(getenv(EnvServiceAccountToken)); envTok != "" {
+				token = envTok
+				source = EnvServiceAccountToken + " env"
+			}
+		}
+		if token == "" {
+			return resolvedAuth{}, false, nil
+		}
 		sum := sha256.Sum256([]byte(token))
 		return resolvedAuth{
 			mode:               AuthModeServiceAccount,
+			policyAuthMode:     policyMode,
 			serviceToken:       token,
+			serviceTokenSource: source,
 			integrationName:    integrationName,
 			integrationVersion: integrationVersion,
 			cacheKey:           "sa:" + hex.EncodeToString(sum[:8]),
-		}, nil
+		}, true, nil
+	}
+
+	switch policyMode {
+	case policy.AuthModeDesktop:
+		if auth, ok := resolveDesktop(); ok {
+			return auth, nil
+		}
+		return resolvedAuth{}, fmt.Errorf(
+			"%w (authMode=%q): run `agy-1pass policy set-account` (no arguments) to auto-detect your 1Password Desktop Account ID, "+
+				"or set %s, and enable 1Password Desktop > Settings > Developer > Integrate with other apps",
+			ErrNotConfigured, policyMode, EnvAccountName,
+		)
+
+	case policy.AuthModeServiceAccount:
+		auth, ok, saErr := resolveSA()
+		if saErr != nil {
+			return resolvedAuth{}, saErr
+		}
+		if ok {
+			return auth, nil
+		}
+		return resolvedAuth{}, fmt.Errorf(
+			"%w (authMode=%q): run `agy-1pass auth set-service-account` to store a Service Account token in the OS keyring, "+
+				"or set %s, or switch authMode via `agy-1pass policy set-auth-mode auto`",
+			ErrNotConfigured, policyMode, EnvServiceAccountToken,
+		)
+
+	case policy.AuthModeDesktopFirst:
+		if auth, ok := resolveDesktop(); ok {
+			return auth, nil
+		}
+		auth, ok, saErr := resolveSA()
+		if saErr != nil {
+			return resolvedAuth{}, saErr
+		}
+		if ok {
+			return auth, nil
+		}
+
+	default: // policy.AuthModeAuto: Service Account > DesktopAuth
+		auth, ok, saErr := resolveSA()
+		if saErr != nil {
+			return resolvedAuth{}, saErr
+		}
+		if ok {
+			return auth, nil
+		}
+		if dAuth, ok := resolveDesktop(); ok {
+			return dAuth, nil
+		}
 	}
 
 	return resolvedAuth{}, fmt.Errorf(
-		"%w: run `agy-1pass policy set-account` (no arguments) to interactively auto-detect your 1Password Desktop Account ID, "+
-			"or pass an explicit account name/ID (`agy-1pass policy set-account \"<account-name>\"`), or set %s, "+
-			"and enable 1Password Desktop > Settings > Developer > Integrate with other apps "+
-			"(or set %s for headless Service Account access)",
+		"%w: run `agy-1pass auth set-service-account` (for headless/remote Service Account auth) or "+
+			"`agy-1pass policy set-account` (no arguments, to auto-detect your 1Password Desktop Account ID), "+
+			"or set %s / %s",
 		ErrNotConfigured, EnvAccountName, EnvServiceAccountToken,
 	)
 }
 
-func (c *SDKClient) ensureBackend(ctx context.Context) (sdkBackend, error) {
+func (c *SDKClient) ensureBackend(ctx context.Context) (sdkBackend, resolvedAuth, error) {
 	auth, err := c.resolveAuth()
 	if err != nil {
-		return nil, err
+		return nil, resolvedAuth{}, err
 	}
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	if auth.mode == AuthModeServiceAccount {
+		c.activeSAToken = auth.serviceToken
+	} else {
+		c.activeSAToken = ""
+	}
+
 	if c.backend != nil && c.cacheKey == auth.cacheKey {
-		return c.backend, nil
+		return c.backend, auth, nil
 	}
 
 	factory := c.factory
@@ -260,24 +452,64 @@ func (c *SDKClient) ensureBackend(ctx context.Context) (sdkBackend, error) {
 	b, err := factory(ctx, auth)
 	if err != nil {
 		if auth.mode == AuthModeDesktop && IsAccountNotFoundError(err) {
-			return nil, FormatAccountNotFoundHint(auth.accountName, err)
+			return nil, auth, FormatAccountNotFoundHint(auth.accountName, err)
 		}
-		return nil, err
+		return nil, auth, sanitizeBackendError(auth, err)
 	}
 	c.backend = b
 	c.cacheKey = auth.cacheKey
-	return b, nil
+	return b, auth, nil
+}
+
+func sanitizeBackendError(auth resolvedAuth, err error) error {
+	if err == nil {
+		return nil
+	}
+	if auth.mode != AuthModeServiceAccount {
+		return err
+	}
+	msg := err.Error()
+	if auth.serviceToken != "" {
+		msg = scrub.New([]string{auth.serviceToken}).Scrub(msg)
+	}
+	if isServiceAccountScopeError(msg) {
+		return fmt.Errorf(
+			"%s (active auth backend: service-account; Service Account vault/Environment permissions are fixed at creation and cannot access Personal/Private vaults — verify this vault/Environment is granted to the Service Account, or switch to DesktopAuth with `agy-1pass policy set-auth-mode desktop`)",
+			msg,
+		)
+	}
+	return errors.New(msg)
+}
+
+func isServiceAccountScopeError(msg string) bool {
+	lower := strings.ToLower(msg)
+	for _, needle := range []string{
+		"not found",
+		"permission",
+		"unauthorized",
+		"forbidden",
+		"access denied",
+		"does not have access",
+		"doesn't have access",
+		"cannot access",
+		"no access",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 // ListVaults returns metadata for all vaults accessible to the authenticated account.
 func (c *SDKClient) ListVaults(ctx context.Context) ([]VaultMetadata, error) {
-	b, err := c.ensureBackend(ctx)
+	b, auth, err := c.ensureBackend(ctx)
 	if err != nil {
 		return nil, err
 	}
 	vaults, err := b.Vaults().List(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("failed to list 1Password vaults: %w", err)
+		return nil, sanitizeBackendError(auth, fmt.Errorf("failed to list 1Password vaults: %w", err))
 	}
 	out := make([]VaultMetadata, 0, len(vaults))
 	for _, v := range vaults {
@@ -296,7 +528,7 @@ func (c *SDKClient) ListItems(ctx context.Context, vaultID string) ([]ItemMetada
 	if strings.TrimSpace(vaultID) == "" {
 		return nil, errors.New("vaultID is required")
 	}
-	b, err := c.ensureBackend(ctx)
+	b, auth, err := c.ensureBackend(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -306,7 +538,7 @@ func (c *SDKClient) ListItems(ctx context.Context, vaultID string) ([]ItemMetada
 	})
 	items, err := b.Items().List(ctx, vaultID, filter)
 	if err != nil {
-		return nil, fmt.Errorf("failed to list items in vault %q: %w", vaultID, err)
+		return nil, sanitizeBackendError(auth, fmt.Errorf("failed to list items in vault %q: %w", vaultID, err))
 	}
 	out := make([]ItemMetadata, 0, len(items))
 	for _, it := range items {
@@ -324,26 +556,26 @@ func (c *SDKClient) GetItemMetadata(ctx context.Context, vaultID, itemID string)
 	if strings.TrimSpace(vaultID) == "" || strings.TrimSpace(itemID) == "" {
 		return nil, errors.New("vaultID and itemID are required")
 	}
-	b, err := c.ensureBackend(ctx)
+	b, auth, err := c.ensureBackend(ctx)
 	if err != nil {
 		return nil, err
 	}
 	item, err := b.Items().Get(ctx, vaultID, itemID)
 	if err != nil {
-		return nil, fmt.Errorf("failed to inspect item metadata %q in vault %q: %w", itemID, vaultID, err)
+		return nil, sanitizeBackendError(auth, fmt.Errorf("failed to inspect item metadata %q in vault %q: %w", itemID, vaultID, err))
 	}
 	return StripItemMetadata(item), nil
 }
 
 // ListEnvironments returns metadata for all accessible 1Password Environments.
 func (c *SDKClient) ListEnvironments(ctx context.Context) ([]EnvironmentMetadata, error) {
-	b, err := c.ensureBackend(ctx)
+	b, auth, err := c.ensureBackend(ctx)
 	if err != nil {
 		return nil, err
 	}
 	envs, err := b.Environments().List(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("failed to list 1Password Environments: %w", err)
+		return nil, sanitizeBackendError(auth, fmt.Errorf("failed to list 1Password Environments: %w", err))
 	}
 	out := make([]EnvironmentMetadata, 0, len(envs))
 	for _, e := range envs {
@@ -362,14 +594,14 @@ func (c *SDKClient) ListEnvironmentSecretNames(ctx context.Context, envID string
 	if strings.TrimSpace(envID) == "" {
 		return nil, errors.New("environment ID or name is required")
 	}
-	b, err := c.ensureBackend(ctx)
+	b, auth, err := c.ensureBackend(ctx)
 	if err != nil {
 		return nil, err
 	}
 	// CRITICAL: reveal MUST be false.
 	secrets, err := b.Environments().ListSecrets(ctx, envID, false)
 	if err != nil {
-		return nil, fmt.Errorf("failed to list secret names for Environment %q: %w", envID, err)
+		return nil, sanitizeBackendError(auth, fmt.Errorf("failed to list secret names for Environment %q: %w", envID, err))
 	}
 	return StripEnvironmentSecretMetadata(secrets), nil
 }
@@ -380,13 +612,13 @@ func (c *SDKClient) ResolveSecret(ctx context.Context, opRef string) (string, er
 	if !strings.HasPrefix(opRef, "op://") {
 		return "", fmt.Errorf("invalid secret reference: must start with op://")
 	}
-	b, err := c.ensureBackend(ctx)
+	b, auth, err := c.ensureBackend(ctx)
 	if err != nil {
 		return "", err
 	}
 	val, err := b.Secrets().Resolve(ctx, opRef)
 	if err != nil {
-		return "", fmt.Errorf("failed to resolve secret reference %q: %w", opRef, err)
+		return "", sanitizeBackendError(auth, fmt.Errorf("failed to resolve secret reference %q: %w", opRef, err))
 	}
 	return val, nil
 }
@@ -397,13 +629,13 @@ func (c *SDKClient) ResolveEnvironment(ctx context.Context, envID string) (map[s
 	if strings.TrimSpace(envID) == "" {
 		return nil, errors.New("environment ID or name is required")
 	}
-	b, err := c.ensureBackend(ctx)
+	b, auth, err := c.ensureBackend(ctx)
 	if err != nil {
 		return nil, err
 	}
 	secrets, err := b.Environments().ListSecrets(ctx, envID, true)
 	if err != nil {
-		return nil, fmt.Errorf("failed to resolve Environment %q: %w", envID, err)
+		return nil, sanitizeBackendError(auth, fmt.Errorf("failed to resolve Environment %q: %w", envID, err))
 	}
 	out := make(map[string]string, len(secrets))
 	for _, s := range secrets {

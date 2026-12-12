@@ -77,8 +77,9 @@ var (
 		".netrc":           true,
 		"_netrc":           true,
 		".npmrc":           true,
-		".pypirc":          true,
-		"credentials.json": true,
+		".pypirc":             true,
+		"credentials.json":    true,
+		"service-account.enc": true,
 	}
 
 	pathArgKeys = map[string]bool{
