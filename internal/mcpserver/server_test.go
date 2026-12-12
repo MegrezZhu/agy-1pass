@@ -37,6 +37,7 @@ type mockOpClient struct {
 	envSecretNames   map[string][]opclient.EnvironmentSecretMetadata
 	resolvedSecrets  map[string]string
 	resolvedEnvs     map[string]map[string]string
+	sshKeys          []opclient.SSHKeyItem
 	listVaultsCalls  int
 	listEnvsCalls    int
 	getItemMetaCalls int
@@ -120,6 +121,12 @@ func (m *mockOpClient) ResolveEnvironment(_ context.Context, envID string) (map[
 		cp[k] = v
 	}
 	return cp, nil
+}
+
+func (m *mockOpClient) DiscoverSSHKeys(_ context.Context, _ []string) ([]opclient.SSHKeyItem, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]opclient.SSHKeyItem(nil), m.sshKeys...), nil
 }
 
 func newTestSession(t *testing.T, cfg Config) *mcp.ClientSession {

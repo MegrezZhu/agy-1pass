@@ -133,3 +133,22 @@ agy-1pass policy --workspace /path/to/repo show
 ```
 
 After the user approves the policy or auth change, retry the original `agy-1pass_broker` tool call.
+
+### Step 6 — Headless Git Push & Commit Signing (Service Account SSH Agent)
+
+For headless or remote Git push and SSH commit signing under Service Account mode, **never** extract SSH private keys with `op read` or write private keys to disk. Instead, instruct the user to use `agy-1pass`'s built-in ephemeral lazy SSH agent and non-secret public-key cache:
+
+```bash
+# Discover SSH Key items from allowlisted vault(s) into non-secret ssh-pubkey-cache.json
+agy-1pass ssh refresh
+agy-1pass ssh list
+
+# Point Git SSH transport and SSH commit signing at agy-1pass (auto-switches between desktop & service-account modes)
+git config core.sshCommand "agy-1pass git-ssh"
+git config gpg.format ssh
+git config gpg.ssh.program "<path-to-agy-1pass>"       # e.g. C:/Users/<you>/go/bin/agy-1pass.exe or $(which agy-1pass)
+git config user.signingkey "key::ssh-ed25519 AAAA..."  # copy public key from `agy-1pass ssh list`
+git config commit.gpgsign true
+```
+
+In `desktop` mode, `agy-1pass` transparently delegates to native `ssh` / `op-ssh-sign`; in `service-account` mode, it serves only the requested key lazily in memory and tears down immediately when Git finishes.

@@ -9,10 +9,12 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 
 	"github.com/1password/onepassword-sdk-go"
+	"golang.org/x/crypto/ssh"
 
 	"agy-1pass/internal/policy"
 	"agy-1pass/internal/scrub"
@@ -87,6 +89,17 @@ type EnvironmentSecretMetadata struct {
 	Concealed bool   `json:"concealed"`
 }
 
+// SSHKeyItem holds strictly non-secret metadata for a 1Password SSH Key item.
+// SECURITY INVARIANT: Private key material is NEVER stored or returned in SSHKeyItem.
+type SSHKeyItem struct {
+	VaultID    string `json:"vaultId"`
+	VaultTitle string `json:"vaultTitle"`
+	ItemID     string `json:"itemId"`
+	ItemTitle  string `json:"itemTitle"`
+	PublicKey  string `json:"publicKey"`
+	OpRef      string `json:"opRef"`
+}
+
 // Client defines the 1Password operations used by the agy-1pass broker.
 //
 // Listing and inspection methods return metadata ONLY (zero secret values).
@@ -98,8 +111,9 @@ type Client interface {
 	GetItemMetadata(ctx context.Context, vaultID, itemID string) (*ItemDetailMetadata, error)
 	ListEnvironments(ctx context.Context) ([]EnvironmentMetadata, error)
 	ListEnvironmentSecretNames(ctx context.Context, envID string) ([]EnvironmentSecretMetadata, error)
+	DiscoverSSHKeys(ctx context.Context, vaultIDs []string) ([]SSHKeyItem, error)
 
-	// Broker-internal resolution methods (ONLY for authenticated_http and run_with_secrets).
+	// Broker-internal resolution methods (ONLY for authenticated_http, run_with_secrets, and ephemeral sshagent).
 	ResolveSecret(ctx context.Context, opRef string) (string, error)
 	ResolveEnvironment(ctx context.Context, envID string) (map[string]string, error)
 }
@@ -648,6 +662,237 @@ func (c *SDKClient) ResolveEnvironment(ctx context.Context, envID string) (map[s
 		out[s.Name] = s.Value
 	}
 	return out, nil
+}
+
+// DiscoverSSHKeys batch-discovers active SSH Key items in the given vault IDs and
+// returns strictly non-secret public-key metadata plus op:// private-key references.
+//
+// Uses one Items().List call and at most one batch Items().GetAll call per vault.
+// SECURITY INVARIANT: Any private key fields returned by GetAll are ignored and
+// discarded in-process; only canonicalized OpenSSH public keys are returned.
+func (c *SDKClient) DiscoverSSHKeys(ctx context.Context, vaultIDs []string) ([]SSHKeyItem, error) {
+	cleanIDs := make([]string, 0, len(vaultIDs))
+	seenVault := make(map[string]struct{}, len(vaultIDs))
+	for _, id := range vaultIDs {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if _, dup := seenVault[id]; dup {
+			continue
+		}
+		seenVault[id] = struct{}{}
+		cleanIDs = append(cleanIDs, id)
+	}
+	if len(cleanIDs) == 0 {
+		return nil, nil
+	}
+
+	b, auth, err := c.ensureBackend(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	vaultTitles := make(map[string]string, len(cleanIDs))
+	vaults, err := b.Vaults().List(ctx)
+	if err != nil {
+		return nil, sanitizeBackendError(auth, fmt.Errorf("failed to list 1Password vaults for SSH discovery: %w", err))
+	}
+	for _, v := range vaults {
+		vaultTitles[v.ID] = v.Title
+	}
+
+	activeFilter := onepassword.NewItemListFilterTypeVariantByState(&onepassword.ItemListFilterByStateInner{
+		Active:   true,
+		Archived: false,
+	})
+
+	discovered := make([]SSHKeyItem, 0)
+	for _, vaultID := range cleanIDs {
+		if !isSafeOpRefSegment(vaultID) {
+			return nil, fmt.Errorf("unsafe vault ID %q for SSH key discovery", vaultID)
+		}
+		overviews, err := b.Items().List(ctx, vaultID, activeFilter)
+		if err != nil {
+			return nil, sanitizeBackendError(auth, fmt.Errorf("failed to list items in vault %q: %w", vaultID, err))
+		}
+		sshItemIDs := make([]string, 0)
+		for _, ov := range overviews {
+			if ov.State != "" && ov.State != onepassword.ItemStateActive {
+				continue
+			}
+			if ov.Category != onepassword.ItemCategorySSHKey {
+				continue
+			}
+			if strings.TrimSpace(ov.ID) == "" || !isSafeOpRefSegment(ov.ID) {
+				continue
+			}
+			sshItemIDs = append(sshItemIDs, ov.ID)
+		}
+		if len(sshItemIDs) == 0 {
+			continue
+		}
+
+		batchResp, err := b.Items().GetAll(ctx, vaultID, sshItemIDs)
+		if err != nil {
+			return nil, sanitizeBackendError(auth, fmt.Errorf("failed to batch-fetch SSH key items in vault %q: %w", vaultID, err))
+		}
+
+		vTitle := vaultTitles[vaultID]
+		for _, resp := range batchResp.IndividualResponses {
+			if resp.Content == nil {
+				continue
+			}
+			item := *resp.Content
+			if item.Category != "" && item.Category != onepassword.ItemCategorySSHKey {
+				continue
+			}
+			if !isSafeOpRefSegment(item.ID) {
+				continue
+			}
+			pubKey, ok := extractNormalizedSSHPublicKey(item)
+			if !ok {
+				continue
+			}
+			itemVaultID := strings.TrimSpace(item.VaultID)
+			if itemVaultID == "" {
+				itemVaultID = vaultID
+			}
+			if !isSafeOpRefSegment(itemVaultID) {
+				continue
+			}
+			title := vaultTitles[itemVaultID]
+			if title == "" {
+				title = vTitle
+			}
+			discovered = append(discovered, SSHKeyItem{
+				VaultID:    itemVaultID,
+				VaultTitle: title,
+				ItemID:     item.ID,
+				ItemTitle:  item.Title,
+				PublicKey:  pubKey,
+				OpRef:      buildSSHPrivateKeyOpRef(itemVaultID, item),
+			})
+		}
+	}
+
+	sort.Slice(discovered, func(i, j int) bool {
+		if discovered[i].VaultTitle != discovered[j].VaultTitle {
+			return discovered[i].VaultTitle < discovered[j].VaultTitle
+		}
+		if discovered[i].ItemTitle != discovered[j].ItemTitle {
+			return discovered[i].ItemTitle < discovered[j].ItemTitle
+		}
+		return discovered[i].ItemID < discovered[j].ItemID
+	})
+
+	return discovered, nil
+}
+
+// buildSSHPrivateKeyOpRef builds a locale-independent op:// secret reference for
+// the item's SSH private key field (preferring the stable field ID such as
+// "private_key" over localized titles like "私钥" or "private key").
+func buildSSHPrivateKeyOpRef(vaultID string, item onepassword.Item) string {
+	sectionTitles := make(map[string]string, len(item.Sections))
+	for _, sec := range item.Sections {
+		sectionTitles[sec.ID] = sec.Title
+	}
+
+	var privField *onepassword.ItemField
+	for i := range item.Fields {
+		if item.Fields[i].FieldType == onepassword.ItemFieldTypeSSHKey {
+			privField = &item.Fields[i]
+			break
+		}
+	}
+	if privField == nil {
+		for i := range item.Fields {
+			f := &item.Fields[i]
+			if strings.EqualFold(strings.TrimSpace(f.ID), "private_key") ||
+				strings.EqualFold(strings.TrimSpace(f.Title), "private key") {
+				privField = f
+				break
+			}
+		}
+	}
+
+	fieldSeg := "private_key"
+	sectionSeg := ""
+	if privField != nil {
+		if seg := pickOpRefSegment(privField.ID, privField.Title); seg != "" {
+			fieldSeg = seg
+		}
+		if privField.SectionID != nil && *privField.SectionID != "" {
+			secID := *privField.SectionID
+			sectionSeg = pickOpRefSegment(secID, sectionTitles[secID])
+		}
+	}
+
+	if sectionSeg != "" {
+		return fmt.Sprintf("op://%s/%s/%s/%s?ssh-format=openssh", vaultID, item.ID, sectionSeg, fieldSeg)
+	}
+	return fmt.Sprintf("op://%s/%s/%s?ssh-format=openssh", vaultID, item.ID, fieldSeg)
+}
+
+// extractNormalizedSSHPublicKey extracts and canonicalizes ONLY the OpenSSH public key
+// from a 1Password SSH Key item. Private key fields and notes are never read or retained.
+func extractNormalizedSSHPublicKey(item onepassword.Item) (string, bool) {
+	// Pass 1: Prefer structured SSHKeyAttributes.PublicKey on ItemFieldDetails.
+	for _, f := range item.Fields {
+		if f.Details != nil && f.Details.Type == onepassword.ItemFieldDetailsTypeVariantSSHKey {
+			if attrs := safeSSHKeyDetails(f.Details); attrs != nil {
+				if norm, ok := normalizeSSHPublicKey(attrs.PublicKey); ok {
+					return norm, true
+				}
+			}
+		}
+	}
+
+	// Pass 2: Fallback to explicit public_key / "public key" field value.
+	// SECURITY: Only inspect fields explicitly named public_key / "public key" (never private_key).
+	for _, f := range item.Fields {
+		if f.FieldType == onepassword.ItemFieldTypeSSHKey {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(f.ID), "public_key") ||
+			strings.EqualFold(strings.TrimSpace(f.Title), "public key") {
+			if norm, ok := normalizeSSHPublicKey(f.Value); ok {
+				return norm, true
+			}
+		}
+	}
+
+	return "", false
+}
+
+// safeSSHKeyDetails guards against onepassword-sdk-go v0.5.0 ItemFieldDetails.SSHKey()
+// dereferencing a nil double-pointer if content was not initialized.
+func safeSSHKeyDetails(d *onepassword.ItemFieldDetails) (attrs *onepassword.SSHKeyAttributes) {
+	if d == nil || d.Type != onepassword.ItemFieldDetailsTypeVariantSSHKey {
+		return nil
+	}
+	defer func() {
+		if recover() != nil {
+			attrs = nil
+		}
+	}()
+	return d.SSHKey()
+}
+
+func normalizeSSHPublicKey(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	// Reject PEM private key material defensively before parsing.
+	if strings.Contains(trimmed, "PRIVATE KEY") {
+		return "", false
+	}
+	pub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(trimmed))
+	if err != nil || pub == nil {
+		return "", false
+	}
+	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(pub))), true
 }
 
 func itemOverviewToMetadata(it onepassword.ItemOverview) ItemMetadata {

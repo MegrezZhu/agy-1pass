@@ -4,12 +4,13 @@ bin/
 *.test
 *.out
 
-# Local overrides and policy (never commit user policy.json or encrypted token envelopes)
+# Local overrides and policy (never commit user policy.json, encrypted token envelopes, or SSH public-key cache)
 agy-1pass.local.json
 policy.json
 !examples/policy.example.json
 service-account.enc
 *.enc
+ssh-pubkey-cache.json
 
 # Environment files (allow safe templates only)
 .env

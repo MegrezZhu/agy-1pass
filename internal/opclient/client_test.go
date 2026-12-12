@@ -2,6 +2,8 @@ package opclient
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"os"
@@ -9,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/1password/onepassword-sdk-go"
+	"golang.org/x/crypto/ssh"
 )
 
 type fakeBackend struct {
@@ -35,17 +38,41 @@ func (f *fakeVaultsAPI) List(_ context.Context, _ ...onepassword.VaultListParams
 
 type fakeItemsAPI struct {
 	onepassword.ItemsAPI
-	listItems []onepassword.ItemOverview
-	getItem   onepassword.Item
-	err       error
+	listItems        []onepassword.ItemOverview
+	listItemsByVault map[string][]onepassword.ItemOverview
+	getItem          onepassword.Item
+	getAllResp       map[string]onepassword.ItemsGetAllResponse
+	getAllCalls      int
+	getAllErr        error
+	err              error
 }
 
-func (f *fakeItemsAPI) List(_ context.Context, _ string, _ ...onepassword.ItemListFilter) ([]onepassword.ItemOverview, error) {
-	return f.listItems, f.err
+func (f *fakeItemsAPI) List(_ context.Context, vaultID string, _ ...onepassword.ItemListFilter) ([]onepassword.ItemOverview, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	if f.listItemsByVault != nil {
+		return f.listItemsByVault[vaultID], nil
+	}
+	return f.listItems, nil
 }
 
 func (f *fakeItemsAPI) Get(_ context.Context, _, _ string) (onepassword.Item, error) {
 	return f.getItem, f.err
+}
+
+func (f *fakeItemsAPI) GetAll(_ context.Context, vaultID string, itemIDs []string) (onepassword.ItemsGetAllResponse, error) {
+	f.getAllCalls++
+	if f.getAllErr != nil {
+		return onepassword.ItemsGetAllResponse{}, f.getAllErr
+	}
+	if f.err != nil {
+		return onepassword.ItemsGetAllResponse{}, f.err
+	}
+	if f.getAllResp != nil {
+		return f.getAllResp[vaultID], nil
+	}
+	return onepassword.ItemsGetAllResponse{}, nil
 }
 
 type fakeSecretsAPI struct {
@@ -561,5 +588,222 @@ func TestSDKClient_NoSilentEscalationAndSATokenScrubbing(t *testing.T) {
 		if !strings.Contains(envErr.Error(), "agy-1pass policy set-auth-mode desktop") {
 			t.Fatalf("expected set-auth-mode desktop hint for phrasing %q, got: %s", phrasing, envErr.Error())
 		}
+	}
+}
+
+func makeTestEd25519PubKey(t *testing.T, comment string) (withComment string, canonical string) {
+	t.Helper()
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ed25519 key: %v", err)
+	}
+	sshPub, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatalf("ssh.NewPublicKey: %v", err)
+	}
+	canonical = strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub)))
+	if comment != "" {
+		withComment = canonical + " " + comment + "\n"
+	} else {
+		withComment = canonical
+	}
+	return withComment, canonical
+}
+
+func TestSDKClient_DiscoverSSHKeys_BatchAndZeroPrivateKeyLeak(t *testing.T) {
+	pub1Raw, pub1Canonical := makeTestEd25519PubKey(t, "alice@dev")
+	pub2Raw, pub2Canonical := makeTestEd25519PubKey(t, "deploy@prod")
+
+	const privLeak1 = "-----BEGIN OPENSSH PRIVATE KEY-----\nSUPER_SECRET_PRIVATE_KEY_ONE\n-----END OPENSSH PRIVATE KEY-----"
+	const privLeak2 = "-----BEGIN OPENSSH PRIVATE KEY-----\nSUPER_SECRET_PRIVATE_KEY_TWO\n-----END OPENSSH PRIVATE KEY-----"
+	const noteLeak = "TOP_SECRET_SSH_NOTE_DO_NOT_LEAK"
+
+	item1 := onepassword.Item{
+		ID:       "item-ssh-1",
+		VaultID:  "vault-dev",
+		Title:    "GitHub Signing",
+		Category: onepassword.ItemCategorySSHKey,
+		Notes:    noteLeak,
+		Fields: []onepassword.ItemField{
+			{
+				ID:        "private_key",
+				Title:     "私钥", // Non-English localized title (must use locale-independent ID "private_key")
+				FieldType: onepassword.ItemFieldTypeSSHKey,
+				Value:     privLeak1,
+				Details: func() *onepassword.ItemFieldDetails {
+					d := onepassword.NewItemFieldDetailsTypeVariantSSHKey(&onepassword.SSHKeyAttributes{
+						PublicKey:   pub1Raw,
+						Fingerprint: "SHA256:ignored-and-recomputed",
+						KeyType:     "Ed25519",
+					})
+					return &d
+				}(),
+			},
+		},
+	}
+
+	item2 := onepassword.Item{
+		ID:       "item-ssh-2",
+		VaultID:  "vault-dev",
+		Title:    "Fallback Public Key Field",
+		Category: onepassword.ItemCategorySSHKey,
+		Fields: []onepassword.ItemField{
+			{
+				ID:        "private_key",
+				Title:     "private key",
+				FieldType: onepassword.ItemFieldTypeSSHKey,
+				Value:     privLeak2,
+			},
+			{
+				ID:        "public_key",
+				Title:     "public key",
+				FieldType: onepassword.ItemFieldTypeText,
+				Value:     pub2Raw,
+			},
+		},
+	}
+
+	// Malicious/corrupt item that mistakenly puts PEM private key in public_key field MUST be rejected.
+	itemCorrupt := onepassword.Item{
+		ID:       "item-corrupt",
+		VaultID:  "vault-dev",
+		Title:    "Corrupt SSH Item",
+		Category: onepassword.ItemCategorySSHKey,
+		Fields: []onepassword.ItemField{
+			{
+				ID:        "public_key",
+				Title:     "public key",
+				FieldType: onepassword.ItemFieldTypeText,
+				Value:     privLeak1,
+			},
+		},
+	}
+
+	fakeItems := &fakeItemsAPI{
+		listItemsByVault: map[string][]onepassword.ItemOverview{
+			"vault-dev": {
+				{ID: "item-login", VaultID: "vault-dev", Title: "GitHub Login", Category: onepassword.ItemCategoryLogin, State: onepassword.ItemStateActive},
+				{ID: "item-ssh-1", VaultID: "vault-dev", Title: "GitHub Signing", Category: onepassword.ItemCategorySSHKey, State: onepassword.ItemStateActive},
+				{ID: "item-ssh-2", VaultID: "vault-dev", Title: "Fallback Public Key Field", Category: onepassword.ItemCategorySSHKey, State: onepassword.ItemStateActive},
+				{ID: "item-corrupt", VaultID: "vault-dev", Title: "Corrupt SSH Item", Category: onepassword.ItemCategorySSHKey, State: onepassword.ItemStateActive},
+				{ID: "item-archived", VaultID: "vault-dev", Title: "Old SSH Key", Category: onepassword.ItemCategorySSHKey, State: onepassword.ItemStateArchived},
+			},
+			"vault-empty": {
+				{ID: "item-only-login", VaultID: "vault-empty", Title: "Only Login", Category: onepassword.ItemCategoryLogin, State: onepassword.ItemStateActive},
+			},
+		},
+		getAllResp: map[string]onepassword.ItemsGetAllResponse{
+			"vault-dev": {
+				IndividualResponses: []onepassword.Response[onepassword.Item, onepassword.ItemsGetAllError]{
+					{Content: &item1},
+					{Content: &item2},
+					{Content: &itemCorrupt},
+				},
+			},
+		},
+	}
+
+	client := NewSDKClient(AuthConfig{
+		AuthMode:            "service-account",
+		ServiceAccountToken: "ops_test_token_1234567890",
+	})
+	client.factory = func(_ context.Context, _ resolvedAuth) (sdkBackend, error) {
+		return &fakeBackend{
+			vaults: &fakeVaultsAPI{
+				list: []onepassword.VaultOverview{
+					{ID: "vault-dev", Title: "Dev"},
+					{ID: "vault-empty", Title: "Empty"},
+				},
+			},
+			items: fakeItems,
+		}, nil
+	}
+
+	// Empty vaultIDs makes zero SDK calls.
+	emptyRes, err := client.DiscoverSSHKeys(context.Background(), nil)
+	if err != nil || len(emptyRes) != 0 {
+		t.Fatalf("expected empty result for empty vaultIDs, got (%+v, %v)", emptyRes, err)
+	}
+
+	keys, err := client.DiscoverSSHKeys(context.Background(), []string{"vault-dev", "vault-empty", "vault-dev"})
+	if err != nil {
+		t.Fatalf("DiscoverSSHKeys failed: %v", err)
+	}
+	if fakeItems.getAllCalls != 1 {
+		t.Fatalf("expected exactly 1 batch GetAll call (skipping vault-empty and duplicate vault-dev), got %d", fakeItems.getAllCalls)
+	}
+	if len(keys) != 2 {
+		t.Fatalf("expected 2 discovered SSH keys (corrupt and archived excluded), got %d: %+v", len(keys), keys)
+	}
+
+	rawJSON, err := json.Marshal(keys)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	serialized := string(rawJSON)
+	for _, forbidden := range []string{privLeak1, privLeak2, "PRIVATE KEY", noteLeak, "alice@dev", "deploy@prod"} {
+		if strings.Contains(serialized, forbidden) {
+			t.Fatalf("DiscoverSSHKeys leaked forbidden content %q in JSON: %s", forbidden, serialized)
+		}
+	}
+
+	// Sorted alphabetically by VaultTitle, ItemTitle: "Fallback Public Key Field" then "GitHub Signing".
+	if keys[0].ItemID != "item-ssh-2" || keys[0].PublicKey != pub2Canonical || keys[0].OpRef != "op://vault-dev/item-ssh-2/private_key?ssh-format=openssh" || keys[0].VaultTitle != "Dev" {
+		t.Fatalf("unexpected keys[0]: %+v", keys[0])
+	}
+	if keys[1].ItemID != "item-ssh-1" || keys[1].PublicKey != pub1Canonical || keys[1].OpRef != "op://vault-dev/item-ssh-1/private_key?ssh-format=openssh" || keys[1].VaultTitle != "Dev" {
+		t.Fatalf("unexpected keys[1]: %+v", keys[1])
+	}
+}
+
+func TestBuildSSHPrivateKeyOpRef_LocalizedAndSectioned(t *testing.T) {
+	secID := "sec_ssh"
+	item := onepassword.Item{
+		ID:       "itm1",
+		VaultID:  "v1",
+		Sections: []onepassword.ItemSection{{ID: secID, Title: "Keys"}},
+		Fields: []onepassword.ItemField{{
+			ID:        "custom_priv_id",
+			Title:     "秘密鍵",
+			SectionID: &secID,
+			FieldType: onepassword.ItemFieldTypeSSHKey,
+		}},
+	}
+	got := buildSSHPrivateKeyOpRef("v1", item)
+	want := "op://v1/itm1/sec_ssh/custom_priv_id?ssh-format=openssh"
+	if got != want {
+		t.Fatalf("buildSSHPrivateKeyOpRef = %q, want %q", got, want)
+	}
+}
+
+func TestSDKClient_DiscoverSSHKeys_ScrubsSATokenOnError(t *testing.T) {
+	const saToken = "ops_SUPER_SECRET_DISCOVER_TOKEN_999"
+	client := NewSDKClient(AuthConfig{
+		AuthMode:            "service-account",
+		ServiceAccountToken: saToken,
+	})
+	client.factory = func(_ context.Context, _ resolvedAuth) (sdkBackend, error) {
+		return &fakeBackend{
+			vaults: &fakeVaultsAPI{
+				list: []onepassword.VaultOverview{{ID: "v1", Title: "Dev"}},
+			},
+			items: &fakeItemsAPI{
+				listItemsByVault: map[string][]onepassword.ItemOverview{
+					"v1": {{ID: "k1", VaultID: "v1", Title: "Key", Category: onepassword.ItemCategorySSHKey}},
+				},
+				getAllErr: errors.New("forbidden vault access with token " + saToken),
+			},
+		}, nil
+	}
+
+	_, err := client.DiscoverSSHKeys(context.Background(), []string{"v1"})
+	if err == nil {
+		t.Fatalf("expected error")
+	}
+	if strings.Contains(err.Error(), saToken) {
+		t.Fatalf("SA token leaked in DiscoverSSHKeys error: %s", err.Error())
+	}
+	if !strings.Contains(err.Error(), "agy-1pass policy set-auth-mode desktop") {
+		t.Fatalf("expected desktop-mode hint on SA scope error, got: %s", err.Error())
 	}
 }

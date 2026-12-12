@@ -36,7 +36,7 @@ var version = "0.1.0"
 
 const internalVerifySubcommand = "__verify-desktop-account"
 
-// cliDeps groups external 1Password detection/validation/keyring hooks for deterministic CLI tests.
+// cliDeps groups external 1Password detection/validation/keyring/exec hooks for deterministic CLI tests.
 type cliDeps struct {
 	detectViaMCP      func(ctx context.Context) (*opclient.DetectedAccount, error)
 	detectViaOPCLI    func(ctx context.Context) ([]opclient.DetectedAccount, error)
@@ -44,6 +44,13 @@ type cliDeps struct {
 	retryValidateAcct opclient.ValidateFunc
 	validateSAToken   func(ctx context.Context, token string) error
 	keyring           tokenstore.Keyring
+	newOpClient       func(policyPath string, keyring tokenstore.Keyring) opclient.Client
+	getenv            func(string) string
+	environ           func() []string
+	execSubprocess    func(ctx context.Context, bin string, args []string, env []string, stdin io.Reader, stdout, stderr io.Writer) int
+	findSSHBin        func() (string, error)
+	findKeygenBin     func() (string, error)
+	findOPSSHSign     func() (string, error)
 }
 
 func defaultCLIDeps() cliDeps {
@@ -100,6 +107,21 @@ func runWithDeps(args []string, stdin io.Reader, stdout, stderr io.Writer, deps 
 		return 0
 	}
 
+	// Passthrough Git SSH / Commit Signing entrypoints BEFORE extractGlobalFlags so
+	// native ssh and ssh-keygen flags (-Y, -f, -p, -o, etc.) are never swallowed.
+	if matched, pPath, wsDir, subcmd, subArgs, pErr := matchPassthroughSubcommand(args); matched {
+		if pErr != nil {
+			fmt.Fprintf(stderr, "agy-1pass %s error: %v\n", subcmd, pErr)
+			return 2
+		}
+		switch subcmd {
+		case "git-ssh":
+			return runGitSSH(subArgs, pPath, wsDir, stdin, stdout, stderr, deps)
+		case "git-sign", "-Y":
+			return runGitSign(subArgs, pPath, wsDir, stdin, stdout, stderr, deps)
+		}
+	}
+
 	// Extract optional global --policy <path> and --workspace <dir> flags from anywhere before dispatch.
 	explicitPolicy, workspaceDir, rest, err := extractGlobalFlags(args)
 	if err != nil {
@@ -137,6 +159,13 @@ func runWithDeps(args []string, stdin io.Reader, stdout, stderr io.Writer, deps 
 		}
 		if err := runAuth(rest[1:], explicitPolicy, stdin, stdout, stderr, deps); err != nil {
 			fmt.Fprintf(stderr, "agy-1pass auth error: %v\n", err)
+			return 1
+		}
+		return 0
+
+	case "ssh":
+		if err := runSSH(rest[1:], explicitPolicy, workspaceDir, stdout, stderr, deps); err != nil {
+			fmt.Fprintf(stderr, "agy-1pass ssh error: %v\n", err)
 			return 1
 		}
 		return 0
@@ -1023,6 +1052,9 @@ Commands:
   hook                        Run Antigravity PreToolUse guardrail (reads stdin JSON, writes stdout JSON)
   auth <subcommand> [args]    Manage OS-keyring-encrypted 1Password Service Account token & auth status
   policy <subcommand> [args]  Inspect or update local default-deny policy.json
+  ssh <list|refresh>          Inspect or refresh cached SSH public keys from allowlisted vaults
+  git-ssh <ssh-args...>       Git core.sshCommand wrapper (ephemeral lazy SSH agent or Desktop passthrough)
+  git-sign -Y <args...>       Git gpg.ssh.program wrapper (also invoked directly as agy-1pass -Y ...)
   doctor                      Read-only environment, IPC library, and policy health check
   version                     Print version string
 

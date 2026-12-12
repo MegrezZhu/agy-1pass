@@ -169,6 +169,32 @@ agy-1pass policy set-auth-mode service-account   # headless Service Account only
 agy-1pass auth clear-service-account
 ```
 
+### Headless Git Push & Commit Signing (Service Account SSH Agent)
+
+When working over remote/headless sessions (where 1Password Desktop's SSH Agent / Windows Hello prompt cannot be interacted with), `agy-1pass` provides an ephemeral, read-only, lazy SSH agent backed by your allowlisted 1Password vaults:
+
+- **How it works:**
+  - `agy-1pass ssh refresh` auto-discovers `SSH Key` items across your allowlisted vaults and writes **only non-secret public-key metadata** (`publicKey`, SHA-256 `fingerprint`, vault/item IDs, and `op://` reference — zero private keys on disk) to `ssh-pubkey-cache.json` (`0600`, ignored by `.gitignore`) alongside `policy.json`.
+  - Each `git push` (`agy-1pass git-ssh`) or signed `git commit` (`agy-1pass -Y sign` / `agy-1pass git-sign -Y sign`) starts an **ephemeral per-invocation lazy SSH agent** (Windows Named Pipe restricted via SDDL ACL to the current user SID only; Unix `0700` temp directory + `0600` socket) with no persistent daemon.
+  - `List` serves public keys from `ssh-pubkey-cache.json` (**0** private-key API calls). On `Sign`/`SignWithFlags` (Ed25519, RSA SHA-256/SHA-512), the agent resolves **only the 1 requested private key** (`1` API call), verifies that the derived public key matches the requested key, signs in memory, immediately wipes PEM bytes, and tears down the listener as soon as Git finishes. Mutating agent operations (`Add`, `Remove`, `Lock`, etc.) are rejected, and `OP_SERVICE_ACCOUNT_TOKEN` is stripped from child `ssh`/`ssh-keygen` environments.
+- **Seamless `authMode` switching:**
+  - When the effective backend is **`desktop`**, `agy-1pass git-ssh` forwards directly to native `ssh` (preserving 1Password Desktop SSH Agent + Windows Hello / Touch ID) and `agy-1pass -Y ...` delegates to `op-ssh-sign`.
+  - When the effective backend is **`service-account`**, `agy-1pass` automatically spins up the ephemeral lazy SSH agent for `git-ssh` and `-Y sign` — while non-signing operations (`-Y verify`, `-Y find-principals`, `-Y check-novalidate`) forward directly to native `ssh-keygen` with **0** 1Password API calls.
+- **Git configuration:**
+
+```powershell
+agy-1pass policy allow-vault "<dev-vault-with-ssh-key>"
+agy-1pass ssh refresh
+agy-1pass ssh list
+git config core.sshCommand "agy-1pass git-ssh"
+git config gpg.format ssh
+git config gpg.ssh.program "C:/Users/<you>/go/bin/agy-1pass.exe"   # or $(which agy-1pass) on macOS/Linux
+git config user.signingkey "key::ssh-ed25519 AAAA..."              # copy public key from `agy-1pass ssh list`
+git config commit.gpgsign true
+```
+
+- **Multi-key tip:** If multiple SSH keys exist across your allowlisted vaults, configure `~/.ssh/config` with `IdentityFile ~/.ssh/<key>.pub` and `IdentitiesOnly yes` per Git host so OpenSSH selects the exact public key you want for each remote.
+
 ### Declaring Project Aliases (`agy-1pass.json`)
 
 Optionally commit a non-secret `agy-1pass.json` manifest at the root of a project (see [`examples/agy-1pass.example.json`](examples/agy-1pass.example.json)), with optional gitignored personal overrides in `agy-1pass.local.json`:
@@ -221,6 +247,10 @@ No local tool can turn a hostile local subprocess into a hardware enclave. `agy-
 | `agy-1pass policy [--policy <path>] [--workspace <dir>] allow-env <id-or-name>` | Add an Environment ID or name to global or workspace `allowedEnvironments`. |
 | `agy-1pass policy [--policy <path>] [--workspace <dir>] allow-host <alias-or-ref> <hostname>` | Approve an exact hostname or strict single-level `*.example.com` pattern for an alias or `op://` ref (global or workspace). |
 | `agy-1pass doctor [--policy <path>] [--workspace <dir>]` | Read-only health check (OS/arch, Go version, `1password-mcp`, native SDK IPC library, `authMode`/effective backend/Service Account status, active policy path + resolution source, workspace count / matched workspace). |
+| `agy-1pass ssh [--policy <path>] [--workspace <dir>] list` | List cached (or auto-refreshed) non-secret SSH public keys (`ItemTitle`, `VaultTitle`, `Fingerprint`, `PublicKey`) filtered by effective policy. |
+| `agy-1pass ssh [--policy <path>] [--workspace <dir>] refresh` | Refresh non-secret `ssh-pubkey-cache.json` from allowlisted vaults (never writes private keys to disk). |
+| `agy-1pass git-ssh <ssh-args...>` | Git `core.sshCommand` wrapper: delegates to native `ssh` in `desktop` mode, or runs an ephemeral per-invocation lazy SSH agent in `service-account` mode. |
+| `agy-1pass -Y ...` / `agy-1pass git-sign -Y ...` | Git `gpg.ssh.program` wrapper: delegates to `op-ssh-sign` in `desktop` mode; in `service-account` mode, uses the ephemeral lazy SSH agent for `-Y sign` and forwards non-signing `-Y` operations (`verify`, `find-principals`, `check-novalidate`) directly to `ssh-keygen` (0 API calls). |
 | `agy-1pass version` | Print `agy-1pass` version information. |
 
 ## CI & Cutting a Release (Maintainers)
