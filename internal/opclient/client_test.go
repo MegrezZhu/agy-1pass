@@ -531,4 +531,35 @@ func TestSDKClient_NoSilentEscalationAndSATokenScrubbing(t *testing.T) {
 	if active := client.ActiveSecrets(); len(active) != 1 || active[0] != saToken {
 		t.Fatalf("expected ActiveSecrets to return active SA token")
 	}
+
+	// Verify live SDK phrasings ("couldn't be found", curly apostrophe, "could not be found")
+	// also trigger the actionable desktop-mode hint while scrubbing the SA token.
+	for _, phrasing := range []string{
+		"environment couldn't be found (token=" + saToken + ")",
+		"environment couldn\u2019t be found (token=" + saToken + ")",
+		"vault could not be found (token=" + saToken + ")",
+	} {
+		c := NewSDKClient(AuthConfig{
+			AuthMode:            "auto",
+			AccountName:         "Alice",
+			ServiceAccountToken: saToken,
+		})
+		c.factory = func(_ context.Context, _ resolvedAuth) (sdkBackend, error) {
+			return &fakeBackend{
+				envs: &fakeEnvsAPI{
+					err: errors.New(phrasing),
+				},
+			}, nil
+		}
+		_, envErr := c.ListEnvironmentSecretNames(context.Background(), "ungranted-env")
+		if envErr == nil {
+			t.Fatalf("expected error for phrasing %q", phrasing)
+		}
+		if strings.Contains(envErr.Error(), saToken) {
+			t.Fatalf("SA token leaked for phrasing %q: %s", phrasing, envErr.Error())
+		}
+		if !strings.Contains(envErr.Error(), "agy-1pass policy set-auth-mode desktop") {
+			t.Fatalf("expected set-auth-mode desktop hint for phrasing %q, got: %s", phrasing, envErr.Error())
+		}
+	}
 }

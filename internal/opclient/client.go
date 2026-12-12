@@ -485,6 +485,9 @@ func isServiceAccountScopeError(msg string) bool {
 	lower := strings.ToLower(msg)
 	for _, needle := range []string{
 		"not found",
+		"couldn't be found",
+		"couldn\u2019t be found",
+		"could not be found",
 		"permission",
 		"unauthorized",
 		"forbidden",
