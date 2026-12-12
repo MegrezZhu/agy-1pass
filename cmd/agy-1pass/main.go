@@ -51,6 +51,9 @@ type cliDeps struct {
 	findSSHBin        func() (string, error)
 	findKeygenBin     func() (string, error)
 	findOPSSHSign     func() (string, error)
+	readSecret        func(stdin io.Reader, stderr io.Writer, prompt string) ([]byte, error)
+	lookPath          func(file string) (string, error)
+	findDesktopIPC    func() (string, []string)
 }
 
 func defaultCLIDeps() cliDeps {
@@ -141,6 +144,13 @@ func runWithDeps(args []string, stdin io.Reader, stdout, stderr io.Writer, deps 
 		}
 		if err := runMCP(explicitPolicy, stderr); err != nil {
 			fmt.Fprintf(stderr, "agy-1pass mcp error: %v\n", err)
+			return 1
+		}
+		return 0
+
+	case "init":
+		if err := runInit(rest[1:], explicitPolicy, workspaceDir, stdin, stdout, stderr, deps); err != nil {
+			fmt.Fprintf(stderr, "agy-1pass init error: %v\n", err)
 			return 1
 		}
 		return 0
@@ -244,7 +254,7 @@ func extractGlobalFlags(args []string) (explicitPolicy string, workspaceDir stri
 func runMCP(explicitPolicy string, stderr io.Writer) error {
 	log.SetOutput(stderr)
 
-	policyPath, _ := policy.ResolvePolicyPath(explicitPolicy)
+	policyPath, policySource := policy.ResolvePolicyPath(explicitPolicy)
 	store := tokenstore.New(policyPath, nil)
 	client := opclient.NewSDKClient(opclient.AuthConfig{
 		AuthModeFunc: func() string {
@@ -273,8 +283,10 @@ func runMCP(explicitPolicy string, stderr io.Writer) error {
 	})
 
 	broker, err := mcpserver.New(mcpserver.Config{
-		PolicyPath: policyPath,
-		OpClient:   client,
+		PolicyPath:   policyPath,
+		PolicySource: policySource,
+		Version:      version,
+		OpClient:     client,
 	})
 	if err != nil {
 		return err
@@ -1048,6 +1060,7 @@ Usage:
   agy-1pass [--policy <path>] [--workspace <dir>] <command> [args]
 
 Commands:
+  init                        Interactive setup wizard (auth, vault/env picker, host rules, SSH cache)
   mcp                         Start the stdio MCP secretless broker server (logs to stderr)
   hook                        Run Antigravity PreToolUse guardrail (reads stdin JSON, writes stdout JSON)
   auth <subcommand> [args]    Manage OS-keyring-encrypted 1Password Service Account token & auth status

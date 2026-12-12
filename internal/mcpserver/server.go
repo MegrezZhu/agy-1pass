@@ -39,6 +39,10 @@ var headerPlaceholderRe = regexp.MustCompile(`\{\{([^{}]+)\}\}`)
 type Config struct {
 	// PolicyPath overrides policy.DefaultPolicyPath() when non-empty.
 	PolicyPath string
+	// PolicySource describes how PolicyPath was resolved (optional diagnostic label).
+	PolicySource string
+	// Version overrides ServerVersion when non-empty.
+	Version string
 	// OpClient provides 1Password metadata queries and broker-internal resolution.
 	OpClient opclient.Client
 	// HTTPClient performs SSRF-hardened, header-injected, scrubbed HTTPS requests.
@@ -50,23 +54,33 @@ type Config struct {
 }
 
 // Broker implements the agy-1pass secretless MCP server.
-// SECURITY INVARIANT: Exposes ZERO raw-secret retrieval tools.
+// SECURITY INVARIANT: Exposes ZERO raw-secret retrieval tools and ZERO policy-mutating tools.
 type Broker struct {
-	policyPath string
-	op         opclient.Client
-	httpClient *httpproxy.Client
-	runnerFunc func(ctx context.Context, req runner.RunRequest) (*runner.RunResult, error)
-	server     *mcp.Server
+	policyPath   string
+	policySource string
+	version      string
+	op           opclient.Client
+	httpClient   *httpproxy.Client
+	runnerFunc   func(ctx context.Context, req runner.RunRequest) (*runner.RunResult, error)
+	server       *mcp.Server
 }
 
-// New creates a new secretless MCP broker server with all 7 metadata/execution tools registered.
+// New creates a new secretless MCP broker server with all 8 metadata/execution tools
+// and the read-only ui://agy-1pass/status.html MCP App resource registered.
 func New(cfg Config) (*Broker, error) {
 	if cfg.OpClient == nil {
 		return nil, errors.New("mcpserver: OpClient is required")
 	}
 	policyPath := strings.TrimSpace(cfg.PolicyPath)
+	policySource := strings.TrimSpace(cfg.PolicySource)
 	if policyPath == "" {
-		policyPath = policy.DefaultPolicyPath()
+		policyPath, policySource = policy.ResolvePolicyPath("")
+	} else if policySource == "" {
+		policySource = policy.PolicySourceFlag
+	}
+	ver := strings.TrimSpace(cfg.Version)
+	if ver == "" {
+		ver = ServerVersion
 	}
 	httpClient := cfg.HTTPClient
 	if httpClient == nil {
@@ -78,19 +92,22 @@ func New(cfg Config) (*Broker, error) {
 	}
 
 	b := &Broker{
-		policyPath: policyPath,
-		op:         cfg.OpClient,
-		httpClient: httpClient,
-		runnerFunc: runnerFn,
+		policyPath:   policyPath,
+		policySource: policySource,
+		version:      ver,
+		op:           cfg.OpClient,
+		httpClient:   httpClient,
+		runnerFunc:   runnerFn,
 	}
 
 	srv := mcp.NewServer(&mcp.Implementation{
 		Name:    ServerName,
 		Title:   "1Password Secretless Broker for Antigravity",
-		Version: ServerVersion,
+		Version: ver,
 	}, nil)
 
 	b.registerTools(srv)
+	b.registerStatusApp(srv)
 	b.server = srv
 	return b, nil
 }

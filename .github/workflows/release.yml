@@ -108,6 +108,7 @@ jobs:
                    "${STAGE_DIR}/plugin/rules" \
                    "${STAGE_DIR}/plugin/skills/1password-environments" \
                    "${STAGE_DIR}/plugin/skills/1password-secrets" \
+                   "${STAGE_DIR}/plugin/skills/1password-setup" \
                    "${STAGE_DIR}/plugin/skills/1password-ssh-git"
 
           go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" \
@@ -122,6 +123,7 @@ jobs:
           cp rules/AGENTS.md "${STAGE_DIR}/plugin/rules/"
           cp skills/1password-environments/SKILL.md "${STAGE_DIR}/plugin/skills/1password-environments/"
           cp skills/1password-secrets/SKILL.md "${STAGE_DIR}/plugin/skills/1password-secrets/"
+          cp skills/1password-setup/SKILL.md "${STAGE_DIR}/plugin/skills/1password-setup/"
           cp skills/1password-ssh-git/SKILL.md "${STAGE_DIR}/plugin/skills/1password-ssh-git/"
 
       - name: Package Unix tar.gz archive
@@ -185,6 +187,7 @@ jobs:
                    "${PLUGIN_STAGE}/rules" \
                    "${PLUGIN_STAGE}/skills/1password-environments" \
                    "${PLUGIN_STAGE}/skills/1password-secrets" \
+                   "${PLUGIN_STAGE}/skills/1password-setup" \
                    "${PLUGIN_STAGE}/skills/1password-ssh-git"
 
           cp plugin.json mcp_config.json hooks.json README.md "${PLUGIN_STAGE}/"
@@ -192,6 +195,7 @@ jobs:
           cp rules/AGENTS.md "${PLUGIN_STAGE}/rules/"
           cp skills/1password-environments/SKILL.md "${PLUGIN_STAGE}/skills/1password-environments/"
           cp skills/1password-secrets/SKILL.md "${PLUGIN_STAGE}/skills/1password-secrets/"
+          cp skills/1password-setup/SKILL.md "${PLUGIN_STAGE}/skills/1password-setup/"
           cp skills/1password-ssh-git/SKILL.md "${PLUGIN_STAGE}/skills/1password-ssh-git/"
 
           tar -C dist/plugin-stage -czf "dist/release/agy-1pass-plugin_${RELEASE_TAG}.tar.gz" agy-1pass

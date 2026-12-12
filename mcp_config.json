@@ -9,6 +9,9 @@
         "mcp"
       ],
       "tools": {
+        "setup_status": {
+          "eager": true
+        },
         "list_environments": {
           "eager": true
         },

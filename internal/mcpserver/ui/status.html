@@ -1,0 +1,733 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>1Password Setup &amp; Status</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg-primary: var(--color-background-primary, #ffffff);
+    --bg-secondary: var(--color-background-secondary, #f6f7f9);
+    --bg-tertiary: var(--color-background-tertiary, #eef0f4);
+    --bg-success: var(--color-background-success, #eaf7ee);
+    --bg-warning: var(--color-background-warning, #fef6e4);
+    --bg-info: var(--color-background-info, #eaf2fe);
+    --bg-danger: var(--color-background-danger, #fdecec);
+    --text-primary: var(--color-text-primary, #1b1f23);
+    --text-secondary: var(--color-text-secondary, #57606a);
+    --text-tertiary: var(--color-text-tertiary, #6e7781);
+    --text-success: var(--color-text-success, #1a7f37);
+    --text-warning: var(--color-text-warning, #9a6700);
+    --text-info: var(--color-text-info, #0969da);
+    --text-danger: var(--color-text-danger, #cf222e);
+    --border-primary: var(--color-border-primary, #d8dee4);
+    --border-secondary: var(--color-border-secondary, #e6ebf1);
+    --ring-primary: var(--color-ring-primary, #0969da);
+    --font: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg-primary: var(--color-background-primary, #16181d);
+      --bg-secondary: var(--color-background-secondary, #1f232b);
+      --bg-tertiary: var(--color-background-tertiary, #292e39);
+      --bg-success: var(--color-background-success, #163022);
+      --bg-warning: var(--color-background-warning, #352a12);
+      --bg-info: var(--color-background-info, #172a45);
+      --bg-danger: var(--color-background-danger, #3a1a1d);
+      --text-primary: var(--color-text-primary, #e6edf3);
+      --text-secondary: var(--color-text-secondary, #9ea7b3);
+      --text-tertiary: var(--color-text-tertiary, #7d8590);
+      --text-success: var(--color-text-success, #56d364);
+      --text-warning: var(--color-text-warning, #e3b341);
+      --text-info: var(--color-text-info, #58a6ff);
+      --text-danger: var(--color-text-danger, #f85149);
+      --border-primary: var(--color-border-primary, #30363d);
+      --border-secondary: var(--color-border-secondary, #262c36);
+      --ring-primary: var(--color-ring-primary, #58a6ff);
+    }
+  }
+
+  :root[data-theme="dark"] {
+    --bg-primary: var(--color-background-primary, #16181d);
+    --bg-secondary: var(--color-background-secondary, #1f232b);
+    --bg-tertiary: var(--color-background-tertiary, #292e39);
+    --bg-success: var(--color-background-success, #163022);
+    --bg-warning: var(--color-background-warning, #352a12);
+    --bg-info: var(--color-background-info, #172a45);
+    --bg-danger: var(--color-background-danger, #3a1a1d);
+    --text-primary: var(--color-text-primary, #e6edf3);
+    --text-secondary: var(--color-text-secondary, #9ea7b3);
+    --text-tertiary: var(--color-text-tertiary, #7d8590);
+    --text-success: var(--color-text-success, #56d364);
+    --text-warning: var(--color-text-warning, #e3b341);
+    --text-info: var(--color-text-info, #58a6ff);
+    --text-danger: var(--color-text-danger, #f85149);
+    --border-primary: var(--color-border-primary, #30363d);
+    --border-secondary: var(--color-border-secondary, #262c36);
+    --ring-primary: var(--color-ring-primary, #58a6ff);
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg-primary);
+    color: var(--text-primary);
+    font-family: var(--font);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+
+  .card {
+    border: 1px solid var(--border-primary);
+    border-radius: 10px;
+    background: var(--bg-primary);
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .title {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+  }
+
+  .subtitle {
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    margin: 2px 0 0 0;
+    word-break: break-all;
+  }
+
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    white-space: nowrap;
+  }
+
+  .badge-pass { background: var(--bg-success); color: var(--text-success); }
+  .badge-warn { background: var(--bg-warning); color: var(--text-warning); }
+  .badge-action { background: var(--bg-danger); color: var(--text-danger); }
+  .badge-info { background: var(--bg-info); color: var(--text-info); }
+
+  .metrics {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+    gap: 8px;
+  }
+
+  .metric {
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-secondary);
+    border-radius: 8px;
+    padding: 8px 10px;
+  }
+
+  .metric-label {
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+
+  .metric-val {
+    font-size: 13px;
+    font-weight: 600;
+    margin-top: 2px;
+    word-break: break-word;
+  }
+
+  .checks {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .check-row {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 7px 10px;
+    border-radius: 7px;
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-secondary);
+  }
+
+  .check-main {
+    min-width: 0;
+    flex: 1;
+  }
+
+  .check-label {
+    font-weight: 600;
+    font-size: 12.5px;
+  }
+
+  .check-detail {
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    margin-top: 1px;
+    word-break: break-word;
+  }
+
+  .cmd-box {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-primary);
+    border-radius: 8px;
+    padding: 7px 10px;
+  }
+
+  .cmd-code {
+    flex: 1;
+    min-width: 0;
+    font-family: var(--mono);
+    font-size: 12px;
+    overflow-x: auto;
+    white-space: nowrap;
+  }
+
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+  }
+
+  button {
+    appearance: none;
+    border: 1px solid var(--border-primary);
+    background: var(--bg-secondary);
+    color: var(--text-primary);
+    border-radius: 7px;
+    padding: 5px 10px;
+    font-family: var(--font);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 0.12s ease, border-color 0.12s ease;
+  }
+
+  button:hover:not(:disabled) {
+    background: var(--bg-tertiary);
+    border-color: var(--ring-primary);
+  }
+
+  button:focus-visible {
+    outline: 2px solid var(--ring-primary);
+    outline-offset: 1px;
+  }
+
+  button:disabled {
+    opacity: 0.55;
+    cursor: default;
+  }
+
+  button.primary {
+    background: var(--bg-info);
+    color: var(--text-info);
+    border-color: var(--border-primary);
+    font-weight: 600;
+  }
+
+  .footer-note {
+    font-size: 11px;
+    color: var(--text-tertiary);
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<main class="card" id="app-root">
+  <header class="header">
+    <div>
+      <div class="title-wrap">
+        <h1 class="title">1Password Setup &amp; Status</h1>
+        <span class="badge badge-info" id="overall-badge">Loading</span>
+      </div>
+      <p class="subtitle" id="policy-subtitle">Read-only inspection via agy-1pass broker</p>
+    </div>
+    <div class="actions">
+      <button type="button" id="btn-recheck" title="Re-run read-only setup_status">Re-check</button>
+      <button type="button" id="btn-docs" class="hidden" title="Open agy-1pass documentation">Open Docs</button>
+    </div>
+  </header>
+
+  <section class="metrics" id="metrics-grid" aria-label="Summary metrics"></section>
+
+  <section class="checks" id="checks-list" aria-label="Setup checks">
+    <div class="check-row">
+      <div class="check-main">
+        <div class="check-label">Connecting to agy-1pass broker...</div>
+        <div class="check-detail">Waiting for read-only setup_status result.</div>
+      </div>
+    </div>
+  </section>
+
+  <section id="cmd-section" class="hidden" aria-label="Recommended terminal setup command">
+    <div class="cmd-box">
+      <code class="cmd-code" id="init-cmd">agy-1pass init</code>
+      <button type="button" class="primary" id="btn-copy">Copy command</button>
+    </div>
+  </section>
+
+  <section class="actions hidden" id="workflow-actions" aria-label="Guided conversation actions">
+    <button type="button" data-prompt="Help me scaffold or update agy-1pass.json for this project using allowlisted 1Password references without creating a .env file.">Scaffold agy-1pass.json</button>
+    <button type="button" data-prompt="Help me set up headless 1Password SSH key Git push and commit signing for this repository using agy-1pass.">Set up Git SSH signing</button>
+    <button type="button" data-prompt="List my allowlisted 1Password Environments and show their secret variable names (without revealing values).">Inspect Environments</button>
+  </section>
+
+  <footer class="footer-note">
+    <span id="meta-line">Read-only view (zero secrets or policy writes over MCP)</span>
+    <span id="status-toast" role="status" aria-live="polite"></span>
+  </footer>
+</main>
+
+<script>
+(function () {
+  "use strict";
+
+  var DOCS_URL = "https://github.com/MegrezZhu/agy-1pass/blob/main/README.md";
+  var PROTOCOL_VERSION = "2026-01-26";
+
+  var nextId = 1;
+  var pending = Object.create(null);
+  var hostCaps = {};
+  var currentProjectDir = "";
+  var currentData = null;
+  var receivedResult = false;
+  var lastW = 0;
+  var lastH = 0;
+
+  var overallBadge = document.getElementById("overall-badge");
+  var policySubtitle = document.getElementById("policy-subtitle");
+  var metricsGrid = document.getElementById("metrics-grid");
+  var checksList = document.getElementById("checks-list");
+  var cmdSection = document.getElementById("cmd-section");
+  var initCmdEl = document.getElementById("init-cmd");
+  var btnCopy = document.getElementById("btn-copy");
+  var btnRecheck = document.getElementById("btn-recheck");
+  var btnDocs = document.getElementById("btn-docs");
+  var workflowActions = document.getElementById("workflow-actions");
+  var metaLine = document.getElementById("meta-line");
+  var statusToast = document.getElementById("status-toast");
+
+  function postJSON(msg) {
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage(msg, "*");
+    }
+  }
+
+  function sendRequest(method, params) {
+    return new Promise(function (resolve, reject) {
+      var id = nextId++;
+      pending[id] = { resolve: resolve, reject: reject };
+      postJSON({
+        jsonrpc: "2.0",
+        id: id,
+        method: method,
+        params: params || {}
+      });
+    });
+  }
+
+  function sendNotification(method, params) {
+    postJSON({
+      jsonrpc: "2.0",
+      method: method,
+      params: params || {}
+    });
+  }
+
+  function applyHostContext(ctx) {
+    if (!ctx || typeof ctx !== "object") return;
+    if (ctx.theme === "dark" || ctx.theme === "light") {
+      document.documentElement.setAttribute("data-theme", ctx.theme);
+    }
+    var vars = ctx.styles && ctx.styles.variables;
+    if (vars && typeof vars === "object") {
+      var keys = Object.keys(vars);
+      for (var i = 0; i < keys.length; i++) {
+        var k = keys[i];
+        var v = vars[k];
+        if (typeof k === "string" && k.indexOf("--") === 0 && typeof v === "string") {
+          document.documentElement.style.setProperty(k, v);
+        }
+      }
+    }
+  }
+
+  function applyCapabilities(caps) {
+    hostCaps = (caps && typeof caps === "object") ? caps : {};
+    if (hostCaps.message) {
+      workflowActions.classList.remove("hidden");
+    } else {
+      workflowActions.classList.add("hidden");
+    }
+    if (hostCaps.openLinks) {
+      btnDocs.classList.remove("hidden");
+    } else {
+      btnDocs.classList.add("hidden");
+    }
+    btnRecheck.disabled = !hostCaps.serverTools;
+  }
+
+  function flashToast(text) {
+    statusToast.textContent = text;
+    window.setTimeout(function () {
+      if (statusToast.textContent === text) {
+        statusToast.textContent = "";
+      }
+    }, 2400);
+  }
+
+  function reportSize() {
+    var root = document.getElementById("app-root");
+    if (!root) return;
+    var rect = root.getBoundingClientRect();
+    var w = Math.ceil(rect.width);
+    var h = Math.ceil(rect.height);
+    if (w > 0 && h > 0 && (w !== lastW || h !== lastH)) {
+      lastW = w;
+      lastH = h;
+      sendNotification("ui/notifications/size-changed", { width: w, height: h });
+    }
+  }
+
+  function clearEl(el) {
+    while (el.firstChild) {
+      el.removeChild(el.firstChild);
+    }
+  }
+
+  function makeMetric(label, value) {
+    var box = document.createElement("div");
+    box.className = "metric";
+    var l = document.createElement("div");
+    l.className = "metric-label";
+    l.textContent = label;
+    var v = document.createElement("div");
+    v.className = "metric-val";
+    v.textContent = value;
+    box.appendChild(l);
+    box.appendChild(v);
+    return box;
+  }
+
+  function badgeClass(status) {
+    if (status === "pass") return "badge badge-pass";
+    if (status === "action") return "badge badge-action";
+    return "badge badge-warn";
+  }
+
+  function badgeLabel(status) {
+    if (status === "pass") return "Ready";
+    if (status === "action") return "Action needed";
+    return "Optional";
+  }
+
+  function renderData(data) {
+    if (!data || typeof data !== "object") return;
+    currentData = data;
+    receivedResult = true;
+    if (typeof data.project_dir === "string" && data.project_dir) {
+      currentProjectDir = data.project_dir;
+    }
+
+    var checks = Array.isArray(data.checks) ? data.checks : [];
+    var hasAction = false;
+    var hasWarn = false;
+    for (var i = 0; i < checks.length; i++) {
+      if (checks[i].status === "action") hasAction = true;
+      else if (checks[i].status === "warn") hasWarn = true;
+    }
+
+    if (hasAction) {
+      overallBadge.className = "badge badge-action";
+      overallBadge.textContent = "Setup needed";
+    } else if (hasWarn) {
+      overallBadge.className = "badge badge-warn";
+      overallBadge.textContent = "Ready (optional items)";
+    } else {
+      overallBadge.className = "badge badge-pass";
+      overallBadge.textContent = "Ready";
+    }
+
+    var subParts = [];
+    if (data.policy_path) {
+      subParts.push("Policy: " + data.policy_path + (data.policy_source ? " (" + data.policy_source + ")" : ""));
+    }
+    if (data.matched_workspace) {
+      subParts.push("Workspace: " + data.matched_workspace);
+    }
+    policySubtitle.textContent = subParts.join("  |  ") || "Read-only setup status";
+
+    clearEl(metricsGrid);
+    var authLabel = (data.effective_auth_backend || "not configured") +
+      (data.auth_mode ? " (mode: " + data.auth_mode + ")" : "");
+    metricsGrid.appendChild(makeMetric("Auth Backend", authLabel));
+    metricsGrid.appendChild(makeMetric(
+      "Effective Allowlists",
+      (data.effective_vault_count || 0) + " vaults, " +
+      (data.effective_env_count || 0) + " envs, " +
+      (data.effective_host_rule_count || 0) + " host rules"
+    ));
+    metricsGrid.appendChild(makeMetric(
+      "Project Manifest",
+      data.manifest_found ? ((data.manifest_secret_count || 0) + " secret binding(s)") : "Not found"
+    ));
+    metricsGrid.appendChild(makeMetric(
+      "Git SSH Cache",
+      data.ssh_cache_exists ? ((data.ssh_cached_key_count || 0) + " allowlisted key(s)") : "Not refreshed"
+    ));
+
+    clearEl(checksList);
+    for (var j = 0; j < checks.length; j++) {
+      var chk = checks[j];
+      var row = document.createElement("div");
+      row.className = "check-row";
+
+      var main = document.createElement("div");
+      main.className = "check-main";
+      var lbl = document.createElement("div");
+      lbl.className = "check-label";
+      lbl.textContent = chk.label || chk.id || "Check";
+      var det = document.createElement("div");
+      det.className = "check-detail";
+      det.textContent = chk.detail || "";
+      main.appendChild(lbl);
+      main.appendChild(det);
+
+      var b = document.createElement("span");
+      b.className = badgeClass(chk.status);
+      b.textContent = badgeLabel(chk.status);
+
+      row.appendChild(main);
+      row.appendChild(b);
+      checksList.appendChild(row);
+    }
+
+    if (data.recommended_init_command) {
+      initCmdEl.textContent = data.recommended_init_command;
+      cmdSection.classList.remove("hidden");
+    } else {
+      cmdSection.classList.add("hidden");
+    }
+
+    metaLine.textContent = "agy-1pass " + (data.version || "") + " (" + (data.os_arch || "") + ") — read-only MCP view";
+    reportSize();
+  }
+
+  function extractToolResultData(res) {
+    if (!res || typeof res !== "object") return null;
+    if (res.structuredContent && typeof res.structuredContent === "object") {
+      return res.structuredContent;
+    }
+    if (Array.isArray(res.content)) {
+      for (var i = 0; i < res.content.length; i++) {
+        var block = res.content[i];
+        if (block && block.type === "text" && typeof block.text === "string") {
+          try {
+            var parsed = JSON.parse(block.text);
+            if (parsed && typeof parsed === "object") return parsed;
+          } catch (_) {}
+        }
+      }
+    }
+    return null;
+  }
+
+  function runRecheck() {
+    if (!hostCaps.serverTools) return;
+    btnRecheck.disabled = true;
+    flashToast("Checking...");
+    var args = currentProjectDir ? { project_dir: currentProjectDir } : {};
+    sendRequest("tools/call", { name: "setup_status", arguments: args })
+      .then(function (result) {
+        var data = extractToolResultData(result);
+        if (data) {
+          renderData(data);
+          flashToast("Updated");
+        } else {
+          flashToast("No structured data");
+        }
+      })
+      .catch(function (err) {
+        flashToast("Check failed: " + (err && err.message ? err.message : "error"));
+      })
+      .finally(function () {
+        btnRecheck.disabled = !hostCaps.serverTools;
+      });
+  }
+
+  function copyCommand() {
+    var text = initCmdEl.textContent || "agy-1pass init";
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      navigator.clipboard.writeText(text).then(function () {
+        flashToast("Copied!");
+      }).catch(function () {
+        fallbackCopy(text);
+      });
+      return;
+    }
+    fallbackCopy(text);
+  }
+
+  function fallbackCopy(text) {
+    var ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      document.execCommand("copy");
+      flashToast("Copied!");
+    } catch (_) {
+      flashToast("Copy unavailable — select command text");
+    }
+    document.body.removeChild(ta);
+  }
+
+  btnCopy.addEventListener("click", copyCommand);
+  btnRecheck.addEventListener("click", runRecheck);
+  btnDocs.addEventListener("click", function () {
+    if (!hostCaps.openLinks) return;
+    sendRequest("ui/open-link", { url: DOCS_URL }).catch(function () {
+      flashToast("Could not open link");
+    });
+  });
+
+  workflowActions.addEventListener("click", function (ev) {
+    var btn = ev.target && ev.target.closest ? ev.target.closest("button[data-prompt]") : null;
+    if (!btn || !hostCaps.message) return;
+    var prompt = btn.getAttribute("data-prompt");
+    if (!prompt) return;
+    btn.disabled = true;
+    sendRequest("ui/message", {
+      role: "user",
+      content: [{ type: "text", text: prompt }]
+    }).then(function () {
+      flashToast("Sent to chat");
+    }).catch(function () {
+      flashToast("Could not send message");
+    }).finally(function () {
+      btn.disabled = false;
+    });
+  });
+
+  // Register message listener BEFORE ui/initialize so no host notification is missed.
+  window.addEventListener("message", function (ev) {
+    var msg = ev.data;
+    if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") return;
+
+    // Handle host-initiated JSON-RPC requests (e.g. ping).
+    if (msg.method && msg.id !== undefined && msg.id !== null) {
+      if (msg.method === "ping") {
+        postJSON({ jsonrpc: "2.0", id: msg.id, result: {} });
+      } else {
+        postJSON({
+          jsonrpc: "2.0",
+          id: msg.id,
+          error: { code: -32601, message: "Method not found: " + msg.method }
+        });
+      }
+      return;
+    }
+
+    // Handle responses to our own requests.
+    if (msg.id !== undefined && msg.id !== null && !msg.method) {
+      var entry = pending[msg.id];
+      if (!entry) return;
+      delete pending[msg.id];
+      if (msg.error) {
+        entry.reject(msg.error);
+      } else {
+        entry.resolve(msg.result);
+      }
+      return;
+    }
+
+    // Handle host notifications.
+    switch (msg.method) {
+      case "ui/notifications/tool-input":
+        if (msg.params && msg.params.arguments && typeof msg.params.arguments.project_dir === "string") {
+          currentProjectDir = msg.params.arguments.project_dir;
+        }
+        break;
+      case "ui/notifications/tool-result":
+        var data = extractToolResultData(msg.params);
+        if (data) renderData(data);
+        break;
+      case "ui/notifications/host-context-changed":
+        applyHostContext(msg.params);
+        break;
+    }
+  });
+
+  if (typeof ResizeObserver === "function") {
+    var ro = new ResizeObserver(function () { reportSize(); });
+    ro.observe(document.documentElement);
+  }
+
+  sendRequest("ui/initialize", {
+    appInfo: { name: "agy-1pass-status", version: "0.1.0" },
+    appCapabilities: {},
+    protocolVersion: PROTOCOL_VERSION
+  }).then(function (initRes) {
+    if (initRes && typeof initRes === "object") {
+      applyCapabilities(initRes.hostCapabilities);
+      applyHostContext(initRes.hostContext);
+    }
+    sendNotification("ui/notifications/initialized", {});
+    reportSize();
+
+    // Standalone global sidebar view safety net: if no tool-result notification
+    // arrives promptly, fetch setup_status directly via tools/call.
+    window.setTimeout(function () {
+      if (!receivedResult && hostCaps.serverTools) {
+        runRecheck();
+      }
+    }, 350);
+  }).catch(function () {
+    overallBadge.className = "badge badge-warn";
+    overallBadge.textContent = "Standalone";
+    reportSize();
+  });
+})();
+</script>
+</body>
+</html>

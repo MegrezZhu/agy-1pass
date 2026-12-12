@@ -16,7 +16,7 @@
     "git-signing"
   ],
   "suggestedPrompts": [
-    "Run a 1Password setup check for this workspace using inspect_manifest and list available secrets or Environments.",
+    "Help me set up and initialize the 1Password integration for this workspace.",
     "Help me wire up agy-1pass.json for this project and run an API call or command with 1Password secrets without creating a .env file.",
     "Help me set up headless 1Password SSH key Git push and commit signing for this repository using agy-1pass."
   ]

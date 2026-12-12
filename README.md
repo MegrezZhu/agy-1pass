@@ -7,7 +7,7 @@ A native **Google Antigravity** plugin and local Go credential broker that lets 
 | Component | What It Does |
 | :--- | :--- |
 | **Official `1password-mcp`** (`agy-1pass_1password`) | Connects to 1Password Desktop for opaque Environment management (6 tools on Windows; 8 on macOS, Linux, and WSL including local `.env` FIFO mounts). |
-| **Secretless `agy-1pass` Broker** (`agy-1pass_broker`) | Local Go stdio MCP server with **zero raw-secret retrieval tools**: injects `{{ALIAS}}` headers on the wire (`authenticated_http`), injects env vars directly into child process memory (`run_with_secrets`), scrubs multi-encoded secrets, and enforces an out-of-workspace default-deny `policy.json`. |
+| **Secretless `agy-1pass` Broker** (`agy-1pass_broker`) | Local Go stdio MCP server with **zero raw-secret retrieval tools**: live read-only inline setup/status card (`setup_status`), wire-level `{{ALIAS}}` header injection (`authenticated_http`), in-memory subprocess injection (`run_with_secrets`), multi-encoding scrubbing, and out-of-workspace default-deny `policy.json`. |
 | **Ephemeral Git SSH Agent** (`agy-1pass git-ssh` / `-Y`) | Auto-discovers non-secret SSH public keys from allowlisted vaults and serves per-invocation lazy SSH signing for headless `git push` and signed `git commit` (seamless switching between Desktop and Service Account modes). |
 | **`PreToolUse` Guardrail Hook** (`hooks.json`) | Pure-stdlib Go hook (~5–15 ms) blocking accidental `.env*`, private key, credential file, and `service-account.enc` reads, blocking `op read`/`--reveal`/`--no-masking`, and prompting on `op run`/`op inject`. |
 
@@ -27,7 +27,7 @@ In the unlocked **1Password Desktop App**:
 Download the archive for your platform (`agy-1pass_<tag>_<os>_<arch>.tar.gz` for `linux/amd64`, `linux/arm64`, `darwin/arm64`, `darwin/amd64`, or `agy-1pass_<tag>_windows_amd64.zip` for `windows/amd64`) along with `checksums.txt` (standalone `agy-1pass-plugin_<tag>.{tar.gz,zip}` bundles are also published):
 
 1. Place **`agy-1pass`** (or **`agy-1pass.exe`**) in a directory on your `PATH`.
-2. Copy the archive's **`plugin/`** folder contents (**9 thin files**: `plugin.json`, `mcp_config.json`, `hooks.json`, `README.md`, `assets/logo.svg`, `rules/AGENTS.md`, `skills/1password-environments/SKILL.md`, `skills/1password-secrets/SKILL.md`, `skills/1password-ssh-git/SKILL.md`) into:
+2. Copy the archive's **`plugin/`** folder contents (**10 thin files**: `plugin.json`, `mcp_config.json`, `hooks.json`, `README.md`, `assets/logo.svg`, `rules/AGENTS.md`, `skills/1password-environments/SKILL.md`, `skills/1password-secrets/SKILL.md`, `skills/1password-ssh-git/SKILL.md`, `skills/1password-setup/SKILL.md`) into:
    - **Global (recommended):** `~/.gemini/config/plugins/agy-1pass` (Windows: `%USERPROFILE%\.gemini\config\plugins\agy-1pass`)
    - **Workspace-scoped:** `<your-repo>/.agents/plugins/agy-1pass` (or point `<your-repo>/.agents/plugins.json` at a parent folder containing `agy-1pass` with `include_only`: `{"entries": [{"path": "..", "include_only": ["agy-1pass"]}]}`)
 
@@ -41,27 +41,22 @@ go install ./cmd/agy-1pass
 CGO_ENABLED=1 go install ./cmd/agy-1pass
 ```
 
-Ensure `$(go env GOPATH)/bin` (Windows: `%USERPROFILE%\go\bin`) is on your `PATH`, then copy ONLY the **9 thin plugin files** listed above into `~/.gemini/config/plugins/agy-1pass` (do not copy `.git/`, Go source, or `bin/`).
+Ensure `$(go env GOPATH)/bin` (Windows: `%USERPROFILE%\go\bin`) is on your `PATH`, then copy ONLY the **10 thin plugin files** listed above into `~/.gemini/config/plugins/agy-1pass` (do not copy `.git/`, Go source, or `bin/`).
 
 > **Windows `PATH` note:** If you added Go or `agy-1pass` to `PATH` while Antigravity was already open, restart Antigravity once so the Language Server inherits the updated `PATH` for `agy-1pass_broker` and `hooks.json`.
 
-### 3. Initialize Policy & Verify
+### 3. Run the Interactive Setup Wizard & Verify
 
-`agy-1pass` is **default-deny** and stores `policy.json` outside your Git repositories (automatically targeting `~/.gemini/antigravity/plugin_data/agy-1pass/policy.json` when the global plugin is installed):
+`agy-1pass` is **default-deny** and stores `policy.json` outside your Git repositories (automatically targeting `~/.gemini/antigravity/plugin_data/agy-1pass/policy.json` when the global plugin is installed). Run the single interactive terminal wizard to configure Desktop/Service Account auth, pick vaults & Environments interactively, and optionally warm your SSH public-key cache:
 
 ```bash
-agy-1pass policy init
-agy-1pass policy set-account                              # interactive auto-detect (recommended)
-# or manually: agy-1pass policy set-account "My Account" [--no-verify]
-# (OP_ACCOUNT_NAME is a fallback only when defaultAccount is unset)
-
-agy-1pass policy --workspace /path/to/repo allow-vault Dev
-agy-1pass policy --workspace /path/to/repo allow-env my-app-dev
-agy-1pass policy --workspace /path/to/repo allow-host OPENAI_API_KEY api.openai.com
-agy-1pass doctor
+agy-1pass init --workspace /path/to/repo     # per-workspace isolation (recommended)
+# or global: agy-1pass init
 ```
 
-Open `[agy-1pass](customization://agy-1pass)` (or **Customizations > Plugins**; `/mcp` in Antigravity CLI) to verify it is enabled, and start a **new conversation** so the MCP servers and `PreToolUse` hook attach cleanly.
+*(Prefer granular commands? See `agy-1pass policy init`, `set-account [--detect]`, `set-account "<name>" [--no-verify]`, `allow-vault`, `allow-env`, and `allow-host` in [docs/cli-reference.md](docs/cli-reference.md); `OP_ACCOUNT_NAME` is a fallback only when `defaultAccount` is unset.)*
+
+Open `[agy-1pass](customization://agy-1pass)` (or **Customizations > Plugins**; `/mcp` in Antigravity CLI) to verify it is enabled, start a **new conversation**, and ask Antigravity *"Help me set up and initialize the 1Password integration for this workspace"* — `setup_status` renders a live read-only interactive setup card inline in Antigravity App (and a clean checklist in CLI/IDE).
 
 ## Common Workflows
 

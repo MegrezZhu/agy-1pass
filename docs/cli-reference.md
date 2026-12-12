@@ -6,6 +6,7 @@
 
 | Command | Purpose |
 | :--- | :--- |
+| `agy-1pass init [--policy <path>] [--workspace <dir>]` | Interactive terminal setup wizard: checks prerequisites, initializes `policy.json` non-destructively, configures Desktop and/or OS-keyring Service Account auth, opens numbered vault & Environment pickers, optionally adds a host allowlist rule, and optionally refreshes the non-secret SSH public-key cache. |
 | `agy-1pass mcp [--policy <path>]` | Start the `agy-1pass_broker` stdio MCP server (logs strictly to `stderr`). |
 | `agy-1pass hook` | Run the Antigravity `PreToolUse` guardrail hook (reads camelCase JSON on `stdin`, writes `{"decision":"allow"\|"deny"\|"force_ask",...}` on `stdout`; zero SDK imports). |
 | `agy-1pass auth [--policy <path>] set-service-account [--stdin] [--no-verify]` | Store a 1Password Service Account token encrypted with AES-256-GCM (`service-account.enc`) + OS keyring key (reads hidden TTY prompt or `--stdin`; strictly rejects positional args). |
@@ -28,12 +29,13 @@
 
 ## MCP Tool Reference
 
-### `agy-1pass_broker` (Local Go Broker — 7 Eager Tools, Zero Raw-Secret Tools)
+### `agy-1pass_broker` (Local Go Broker — 8 Eager Tools, Zero Raw-Secret Tools)
 
-All 7 tools accept an optional `project_dir` string for per-workspace policy scoping (validated against host MCP `roots` when advertised).
+All 8 tools accept an optional `project_dir` string for per-workspace policy scoping (validated against host MCP `roots` when advertised).
 
 | Tool | Parameters | Behavior & Limits |
 | :--- | :--- | :--- |
+| **`setup_status`** | `project_dir?` | **100% read-only** health & onboarding status check returning structured pass/warn/action checks, prerequisite & auth status (never secrets or token prefixes), policy/workspace counts, manifest & SSH cache summary, and a tailored `agy-1pass init` command. Backed by the embedded MCP App resource `ui://agy-1pass/status.html` (`text/html;profile=mcp-app`, inline chat card + `global` sidebar view in Antigravity App; clean plain-text fallback in CLI/IDE). |
 | **`inspect_manifest`** | `project_dir?` | Reads `agy-1pass.json` + optional gitignored `agy-1pass.local.json`; reports `matched_workspace`, `auth_mode`, `effective_auth_backend`, `service_account_configured` (bool only), declared aliases/hosts, and policy approval status. |
 | **`list_environments`** | `project_dir?` | Lists only Environments allowlisted in the effective policy. |
 | **`list_environment_secrets`** | `environment`, `project_dir?` | Lists secret variable **names only** (`reveal=false`) for an allowlisted Environment. |
@@ -77,4 +79,4 @@ git tag v0.1.0
 git push origin v0.1.0
 ```
 
-The release workflow natively builds all 5 targets (`linux/amd64` and `linux/arm64` via `gcc-aarch64-linux-gnu` with `CGO_ENABLED=1`, `darwin/arm64` and `darwin/amd64` on `macos-latest` with `CGO_ENABLED=1`, and `windows/amd64` with `CGO_ENABLED=0`), injects the tag version into `main.version` via `-ldflags`, packages each platform archive (`agy-1pass` binary + 9-file thin `plugin/` bundle) alongside standalone `agy-1pass-plugin_<tag>.{tar.gz,zip}` bundles, generates deterministic SHA-256 `checksums.txt`, and publishes a GitHub Release with auto-generated notes.
+The release workflow natively builds all 5 targets (`linux/amd64` and `linux/arm64` via `gcc-aarch64-linux-gnu` with `CGO_ENABLED=1`, `darwin/arm64` and `darwin/amd64` on `macos-latest` with `CGO_ENABLED=1`, and `windows/amd64` with `CGO_ENABLED=0`), injects the tag version into `main.version` via `-ldflags`, packages each platform archive (`agy-1pass` binary + 10-file thin `plugin/` bundle) alongside standalone `agy-1pass-plugin_<tag>.{tar.gz,zip}` bundles, generates deterministic SHA-256 `checksums.txt`, and publishes a GitHub Release with auto-generated notes.

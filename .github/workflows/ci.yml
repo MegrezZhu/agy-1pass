@@ -132,11 +132,25 @@ jobs:
           if not isinstance(prompts, list) or len(prompts) > 3 or any(not isinstance(p, str) or not p.strip() for p in prompts):
               raise SystemExit("plugin.json suggestedPrompts must be a list of at most 3 non-empty strings")
 
-          # Validate mcp_config.json servers
+          # Validate mcp_config.json servers and 8 eager broker tools
           servers = parsed["mcp_config.json"].get("mcpServers", {})
           for req_srv in ("1password", "broker"):
               if req_srv not in servers:
                   raise SystemExit(f"mcp_config.json missing mcpServers.{req_srv}")
+          broker_tools = servers["broker"].get("tools", {})
+          expected_broker_tools = {
+              "setup_status",
+              "list_environments",
+              "list_environment_secrets",
+              "search_secrets",
+              "find_login_hint",
+              "inspect_manifest",
+              "authenticated_http",
+              "run_with_secrets",
+          }
+          missing_tools = expected_broker_tools - set(broker_tools.keys())
+          if missing_tools:
+              raise SystemExit(f"mcp_config.json broker missing tools: {sorted(missing_tools)}")
 
           # Validate hooks.json named hook schema with PreToolUse entry invoking agy-1pass hook
           hooks_doc = parsed["hooks.json"]
@@ -173,13 +187,14 @@ jobs:
           for df in doc_files:
               read_utf8_no_bom(str(df))
 
-          # Validate skills/*/SKILL.md frontmatter (explicitly requiring all 3 core skills)
+          # Validate skills/*/SKILL.md frontmatter (explicitly requiring all 4 core skills)
           skill_files = sorted(pathlib.Path("skills").glob("*/SKILL.md"))
           if not skill_files:
               raise SystemExit("No skills/*/SKILL.md files found")
           required_skills = {
               "1password-environments",
               "1password-secrets",
+              "1password-setup",
               "1password-ssh-git",
           }
           found_skills = {sf.parent.name for sf in skill_files}
@@ -201,5 +216,5 @@ jobs:
                       f"{sf} frontmatter name {name_match.group(1)!r} != folder {sf.parent.name!r}"
                   )
 
-          print(f"Validated {len(json_files)} JSON files, {len(doc_files)} docs, assets/logo.svg, rules/AGENTS.md, and {len(skill_files)} skills cleanly.")
+          print(f"Validated {len(json_files)} JSON files, {len(doc_files)} docs, {len(broker_tools)} broker tools, assets/logo.svg, rules/AGENTS.md, and {len(skill_files)} skills cleanly.")
           PY

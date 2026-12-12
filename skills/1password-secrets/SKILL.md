@@ -13,7 +13,9 @@ description: >-
 
 Use `agy-1pass_broker` whenever a task needs credentials for an external API call, a local test/CLI command, or a website sign-in reminder. The broker exposes **zero raw-secret retrieval tools**: secret values never enter the LLM context, tool responses, or logs.
 
-**Workspace scoping rule:** Pass `project_dir` (set to the active repository root) on **all 7 broker tools** so the broker evaluates the effective policy (`global ∪ matched workspace` from the user's out-of-workspace `policy.json`). When the MCP host advertises `roots`, the broker also verifies that `project_dir` stays within host-reported workspace roots.
+*(For first-time onboarding or interactive setup, use the **`1password-setup`** skill or run `agy-1pass init` in your terminal.)*
+
+**Workspace scoping rule:** Pass `project_dir` (set to the active repository root) on **all 8 broker tools** so the broker evaluates the effective policy (`global ∪ matched workspace` from the user's out-of-workspace `policy.json`). When the MCP host advertises `roots`, the broker also verifies that `project_dir` stays within host-reported workspace roots.
 
 ## Discovery & Execution Workflow
 

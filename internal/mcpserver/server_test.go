@@ -26,6 +26,7 @@ import (
 	"agy-1pass/internal/policy"
 	"agy-1pass/internal/runner"
 	"agy-1pass/internal/scrub"
+	"agy-1pass/internal/sshagent"
 )
 
 type mockOpClient struct {
@@ -199,9 +200,9 @@ func TestBroker_ExposesOnlyExpectedMetadataAndExecutionTools(t *testing.T) {
 	for _, tool := range listRes.Tools {
 		got = append(got, tool.Name)
 		lower := strings.ToLower(tool.Name)
-		for _, forbidden := range []string{"get_secret", "resolve_secret", "read_secret", "reveal"} {
+		for _, forbidden := range []string{"get_secret", "resolve_secret", "read_secret", "reveal", "write_policy", "set_policy", "allow_vault", "set_token"} {
 			if strings.Contains(lower, forbidden) {
-				t.Fatalf("forbidden raw-secret tool exposed: %q", tool.Name)
+				t.Fatalf("forbidden tool exposed: %q", tool.Name)
 			}
 		}
 	}
@@ -215,6 +216,7 @@ func TestBroker_ExposesOnlyExpectedMetadataAndExecutionTools(t *testing.T) {
 		"list_environments",
 		"run_with_secrets",
 		"search_secrets",
+		"setup_status",
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("unexpected MCP tools:\n got: %v\nwant: %v", got, want)
@@ -1278,5 +1280,254 @@ func TestBroker_InspectManifestAuthStatusAndActiveSATokenScrubbing(t *testing.T)
 	}
 	if strings.Contains(toolResultText(res), activeSATok) || !strings.Contains(toolResultText(res), scrub.RedactedPlaceholder) {
 		t.Fatalf("expected active SA token scrubbed from tool error, got: %q", toolResultText(res))
+	}
+}
+
+func TestBroker_SetupStatusApp_ToolMetaResourceAndReadOnlyOutput(t *testing.T) {
+	tmpDir := t.TempDir()
+	policyPath := filepath.Join(tmpDir, "policy.json")
+	projDir := filepath.Join(tmpDir, "workspace-app")
+	outsideDir := filepath.Join(tmpDir, "outside-app")
+	if err := os.MkdirAll(projDir, 0o700); err != nil {
+		t.Fatalf("mkdir projDir: %v", err)
+	}
+	if err := os.MkdirAll(outsideDir, 0o700); err != nil {
+		t.Fatalf("mkdir outsideDir: %v", err)
+	}
+
+	normProj, err := policy.NormalizeWorkspacePath(projDir)
+	if err != nil {
+		t.Fatalf("NormalizeWorkspacePath: %v", err)
+	}
+	if err := policy.SavePolicy(policyPath, &policy.Policy{
+		AuthMode:       policy.AuthModeAuto,
+		DefaultAccount: "Alice",
+		AllowedVaults:  []string{"GlobalVault"},
+		Workspaces: map[string]policy.WorkspacePolicy{
+			normProj: {
+				AllowedVaults:       []string{"WSVault"},
+				AllowedEnvironments: []string{"ws-dev"},
+				AllowedHosts:        map[string][]string{"API_KEY": {"api.example.com"}},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("SavePolicy: %v", err)
+	}
+
+	// Write a project manifest and a valid non-secret SSH pubkey cache.
+	if err := os.WriteFile(filepath.Join(projDir, "agy-1pass.json"), []byte(`{"secrets":{"API_KEY":{"ref":"op://WSVault/item/cred"}}}`), 0o600); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+	const dummyPub = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMlzKt9/2kaTOOkXmY7DTdxNoQl8BbWLeDx0hRxF4cDI"
+	if err := sshagent.SaveCache(sshagent.CachePath(policyPath), &sshagent.Cache{
+		Version: sshagent.CacheVersion,
+		Entries: []sshagent.CacheEntry{{
+			PublicKey:  dummyPub,
+			VaultID:    "v-ws",
+			VaultTitle: "WSVault",
+			ItemID:     "i-1",
+			ItemTitle:  "Signing Key",
+			OpRef:      "op://v-ws/i-1/private_key?ssh-format=openssh",
+		}},
+	}); err != nil {
+		t.Fatalf("SaveCache: %v", err)
+	}
+
+	const envSATok = "ops_SUPER_SECRET_STATUS_TOKEN_DO_NOT_LEAK"
+	t.Setenv(opclient.EnvServiceAccountToken, envSATok)
+
+	mock := &mockOpClient{activeSecrets: []string{envSATok}}
+	cs := newTestSession(t, Config{
+		PolicyPath:   policyPath,
+		PolicySource: policy.PolicySourceFlag,
+		Version:      "0.2.0-test",
+		OpClient:     mock,
+	})
+
+	// 1. Verify setup_status tool metadata advertises ui://agy-1pass/status.html + global entrypoint.
+	toolsRes, err := cs.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	var statusTool *mcp.Tool
+	for _, tool := range toolsRes.Tools {
+		if tool.Name == "setup_status" {
+			statusTool = tool
+			break
+		}
+	}
+	if statusTool == nil {
+		t.Fatalf("setup_status tool not registered")
+	}
+	if statusTool.Annotations == nil || !statusTool.Annotations.ReadOnlyHint {
+		t.Fatalf("setup_status must advertise ReadOnlyHint=true")
+	}
+	metaJSON, err := json.Marshal(statusTool.Meta)
+	if err != nil {
+		t.Fatalf("marshal setup_status _meta: %v", err)
+	}
+	metaStr := string(metaJSON)
+	for _, wantSub := range []string{
+		`"resourceUri":"ui://agy-1pass/status.html"`,
+		`"com.google.antigravity/ui"`,
+		`"type":"global"`,
+		`"title":"1Password Setup \u0026 Status"`,
+	} {
+		if !strings.Contains(metaStr, wantSub) {
+			t.Fatalf("setup_status _meta missing %q: %s", wantSub, metaStr)
+		}
+	}
+
+	// 2. Verify resources/list and resources/read serve ui://agy-1pass/status.html cleanly.
+	resList, err := cs.ListResources(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("ListResources: %v", err)
+	}
+	foundRes := false
+	for _, r := range resList.Resources {
+		if r.URI == StatusUIResourceURI {
+			foundRes = true
+			if r.MIMEType != StatusUIMIMEType {
+				t.Fatalf("resource MIMEType = %q, want %q", r.MIMEType, StatusUIMIMEType)
+			}
+		}
+	}
+	if !foundRes {
+		t.Fatalf("resource %q not listed in resources/list", StatusUIResourceURI)
+	}
+
+	readRes, err := cs.ReadResource(context.Background(), &mcp.ReadResourceParams{URI: StatusUIResourceURI})
+	if err != nil {
+		t.Fatalf("ReadResource(%q): %v", StatusUIResourceURI, err)
+	}
+	if len(readRes.Contents) != 1 || readRes.Contents[0].MIMEType != StatusUIMIMEType {
+		t.Fatalf("unexpected ReadResource contents: %+v", readRes.Contents)
+	}
+	html := readRes.Contents[0].Text
+	if len(html) == 0 || len(html) >= 10*1024*1024 {
+		t.Fatalf("unexpected HTML size: %d", len(html))
+	}
+	if strings.HasPrefix(html, "\uFEFF") {
+		t.Fatalf("status.html must not contain UTF-8 BOM")
+	}
+	// CSP safety: zero external script/stylesheet/CDN tags.
+	lowerHTML := strings.ToLower(html)
+	for _, forbiddenTag := range []string{"<script src=", "<link ", "@import", "cdn.jsdelivr", "unpkg.com", "cdnjs.cloudflare"} {
+		if strings.Contains(lowerHTML, forbiddenTag) {
+			t.Fatalf("status.html must be self-contained under default-src 'none' CSP, found %q", forbiddenTag)
+		}
+	}
+	for _, sepMethod := range []string{
+		"ui/initialize",
+		"ui/notifications/initialized",
+		"ui/notifications/tool-result",
+		"ui/notifications/host-context-changed",
+		"ui/notifications/size-changed",
+		"tools/call",
+		"ui/message",
+		"ui/open-link",
+	} {
+		if !strings.Contains(html, sepMethod) {
+			t.Fatalf("status.html missing SEP-1865 method %q", sepMethod)
+		}
+	}
+
+	// 3. Call setup_status: verify both text content and structuredContent, zero SDK calls, zero token leakage!
+	callRes, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
+		Name:      "setup_status",
+		Arguments: map[string]any{"project_dir": projDir},
+	})
+	if err != nil {
+		t.Fatalf("CallTool(setup_status): %v", err)
+	}
+	if callRes.IsError {
+		t.Fatalf("setup_status returned IsError=true: %s", toolResultText(callRes))
+	}
+	textFallback := toolResultText(callRes)
+	if !strings.Contains(textFallback, "agy-1pass 0.2.0-test") || !strings.Contains(textFallback, "Recommended setup command:") {
+		t.Fatalf("unexpected text fallback:\n%s", textFallback)
+	}
+	if strings.Contains(textFallback, envSATok) || strings.Contains(textFallback, "ops_SUPER") {
+		t.Fatalf("setup_status text leaked SA token!")
+	}
+
+	scBytes, err := json.Marshal(callRes.StructuredContent)
+	if err != nil {
+		t.Fatalf("marshal structuredContent: %v", err)
+	}
+	if strings.Contains(string(scBytes), envSATok) || strings.Contains(string(scBytes), "ops_SUPER") {
+		t.Fatalf("setup_status structuredContent leaked SA token!")
+	}
+	var out SetupStatusOutput
+	if err := json.Unmarshal(scBytes, &out); err != nil {
+		t.Fatalf("unmarshal SetupStatusOutput: %v", err)
+	}
+	if !out.PolicyExists || out.EffectiveAuthBackend != "service-account" || !out.ServiceAccountConfigured {
+		t.Fatalf("unexpected SetupStatusOutput auth/policy: %+v", out)
+	}
+	if out.MatchedWorkspace != normProj || out.EffectiveVaultCount != 2 || out.EffectiveEnvCount != 1 || out.EffectiveHostRuleCount != 1 {
+		t.Fatalf("unexpected SetupStatusOutput workspace counts: %+v", out)
+	}
+	if !out.ManifestFound || out.ManifestSecretCount != 1 || !out.SSHCacheExists || out.SSHCachedKeyCount != 1 {
+		t.Fatalf("unexpected SetupStatusOutput manifest/ssh fields: %+v", out)
+	}
+	// Verify ManifestFound is false in a directory without agy-1pass.json.
+	emptyRes, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
+		Name:      "setup_status",
+		Arguments: map[string]any{"project_dir": outsideDir},
+	})
+	if err != nil || emptyRes.IsError {
+		t.Fatalf("CallTool(setup_status, empty dir): err=%v isError=%v", err, emptyRes != nil && emptyRes.IsError)
+	}
+	emptyBytes, _ := json.Marshal(emptyRes.StructuredContent)
+	var emptyOut SetupStatusOutput
+	if err := json.Unmarshal(emptyBytes, &emptyOut); err != nil {
+		t.Fatalf("unmarshal emptyOut: %v", err)
+	}
+	if emptyOut.ManifestFound || emptyOut.ManifestSecretCount != 0 {
+		t.Fatalf("expected ManifestFound=false in directory without agy-1pass.json, got %+v", emptyOut)
+	}
+	if !strings.Contains(out.RecommendedInitCommand, "agy-1pass init --workspace") {
+		t.Fatalf("unexpected RecommendedInitCommand: %q", out.RecommendedInitCommand)
+	}
+	if len(out.Checks) < 5 {
+		t.Fatalf("expected diagnostic checks, got %+v", out.Checks)
+	}
+	if mock.listVaultsCalls != 0 || mock.listEnvsCalls != 0 || mock.resolveSecCalls != 0 {
+		t.Fatalf("setup_status must make zero 1Password SDK calls, got vaults=%d envs=%d resolve=%d",
+			mock.listVaultsCalls, mock.listEnvsCalls, mock.resolveSecCalls)
+	}
+
+	// 4. Verify MCP host roots anti-spoofing rejects project_dir outside advertised roots.
+	broker, err := New(Config{PolicyPath: policyPath, OpClient: mock})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+	st, ct := mcp.NewInMemoryTransports()
+	ss, err := broker.MCPServer().Connect(ctx, st, nil)
+	if err != nil {
+		t.Fatalf("server connect: %v", err)
+	}
+	rootClient := mcp.NewClient(&mcp.Implementation{Name: "rooted-client", Version: "0.1.0"}, nil)
+	rootClient.AddRoots(&mcp.Root{URI: localDirToFileURI(projDir), Name: "proj"})
+	rcs, err := rootClient.Connect(ctx, ct, &mcp.ClientSessionOptions{ProtocolVersion: "2025-11-25"})
+	if err != nil {
+		t.Fatalf("client connect: %v", err)
+	}
+	defer func() {
+		_ = rcs.Close()
+		_ = ss.Close()
+	}()
+
+	spoofRes, err := rcs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "setup_status",
+		Arguments: map[string]any{"project_dir": outsideDir},
+	})
+	if err != nil {
+		t.Fatalf("CallTool spoofed setup_status protocol error: %v", err)
+	}
+	if !spoofRes.IsError || !strings.Contains(toolResultText(spoofRes), "outside the MCP host's workspace roots") {
+		t.Fatalf("expected MCP roots anti-spoofing rejection on setup_status, got isError=%v text=%q", spoofRes.IsError, toolResultText(spoofRes))
 	}
 }
