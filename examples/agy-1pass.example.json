@@ -1,0 +1,11 @@
+{
+  "environment": "<optional-env-id>",
+  "secrets": {
+    "OPENAI_API_KEY": {
+      "ref": "op://<vault_id>/<item_id>/credential",
+      "allowedHosts": [
+        "api.openai.com"
+      ]
+    }
+  }
+}

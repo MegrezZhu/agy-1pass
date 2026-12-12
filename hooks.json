@@ -1,0 +1,16 @@
+{
+  "agy-1pass-secret-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command|read_file|view_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "agy-1pass hook",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

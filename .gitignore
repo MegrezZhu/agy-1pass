@@ -1,0 +1,27 @@
+# Build outputs and binaries
+bin/
+*.exe
+*.test
+*.out
+
+# Local overrides and policy (never commit user policy.json)
+agy-1pass.local.json
+policy.json
+!examples/policy.example.json
+
+# Environment files (allow safe templates only)
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+!.env.op
+!.env.dist
+
+# Private keys
+*.pem
+*.key
+
+# OS junk
+.DS_Store
+Thumbs.db

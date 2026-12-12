@@ -1,0 +1,107 @@
+---
+name: 1password-secrets
+description: >-
+  Use the local agy-1pass secretless broker (agy-1pass_broker) to inspect
+  agy-1pass.json manifests, discover allowlisted 1Password items without exposing
+  values, make authenticated HTTPS API calls with {{ALIAS}} header placeholders,
+  run local commands/tests with in-memory secret injection and scrubbed output,
+  surface non-secret website login hints, and guide users through agy-1pass
+  policy configuration.
+---
+
+# Secretless 1Password Broker Workflow (`agy-1pass`)
+
+Use `agy-1pass_broker` whenever a task needs credentials for an external API call, a local test/CLI command, or a website sign-in reminder. The broker exposes **zero raw-secret retrieval tools**: secret values never enter the LLM context, tool responses, or logs.
+
+## Tiered Discovery & Execution Workflow
+
+### Step 1 — Tier 1: Check the project manifest first (`inspect_manifest`)
+
+Always start by calling `inspect_manifest` with `project_dir` set to the active repository root.
+
+- `inspect_manifest` reads `agy-1pass.json` (plus optional gitignored `agy-1pass.local.json` overrides) and reports:
+  - Optional project `environment`.
+  - Declared secret aliases (`OPENAI_API_KEY`, etc.), their `op://` references, and informational `allowedHosts`.
+  - Whether each vault, Environment, and egress host is currently approved in the user's local `${PLUGIN_DATA}/policy.json`.
+- **Security boundary:** A repository's `agy-1pass.json` **cannot self-approve** vaults, Environments, or egress hosts. Only the user's local `${PLUGIN_DATA}/policy.json` authorizes egress and access.
+
+### Step 2 — Tier 3: Allowlisted metadata discovery & disambiguation
+
+If the secret is not declared in `agy-1pass.json`:
+
+1. Call `search_secrets` (with optional `query`, `category`, `domain`, and `include_fields: true`) to search **only allowlisted vaults** (`policy.allowedVaults`). It returns metadata only (`vault_id`, `vault_title`, `item_id`, `title`, `category`, `websites`, `op_ref_prefix`, and optionally field labels/types/`op_ref` with all values, notes, and TOTP codes stripped).
+2. For Environment-backed projects, call `list_environments` and `list_environment_secrets` (returns secret variable *names* only with `reveal=false`).
+3. **Disambiguate before acting:** If more than one vault item, field, or Environment matches, use `ask_question` to confirm the exact choice with the user instead of guessing.
+
+### Step 3 — Execute without exposing secrets
+
+Choose the narrowest execution tool that fits the task:
+
+#### Option A: External HTTPS API calls — `authenticated_http` *(Strongest boundary — prefer this)*
+
+Use `authenticated_http` whenever calling a third-party REST/GraphQL/JSON API:
+
+- **Arguments:** `{method, url, headers, body, project_dir, timeout_seconds}`.
+- **Placeholders:** Put `{{ALIAS}}` (declared in `agy-1pass.json`) or `{{op://vault/item/field}}` inside **`headers` values only**, e.g.:
+  ```json
+  {
+    "method": "GET",
+    "url": "https://api.openai.com/v1/models",
+    "headers": {
+      "Authorization": "Bearer {{OPENAI_API_KEY}}"
+    },
+    "project_dir": "/path/to/repo"
+  }
+  ```
+- **Enforced guardrails:**
+  - HTTPS only; embedded URL credentials (`https://user:pass@...`) and placeholders in URLs, query strings, or the `Host` header are rejected.
+  - Target hostname must match an approved entry for that alias/ref in `${PLUGIN_DATA}/policy.json` (wildcards like `*` are never accepted).
+  - DNS-pinned SSRF protection blocks loopback, RFC1918 private networks, link-local / cloud metadata (`169.254.169.254`), CGNAT, and IPv4-mapped IPv6 addresses.
+  - Redirects are disabled so `Authorization` headers are never forwarded across hosts.
+  - Response bodies, headers, and error strings are multi-encoding scrubbed (raw, base64 variants, URL-encoded, hex, JSON-escaped) before returning.
+
+#### Option B: Local commands, test suites, and tools — `run_with_secrets`
+
+Use `run_with_secrets` when a local binary or test runner needs secrets via environment variables (also the recommended Environment runner on native Windows):
+
+- **Arguments:** `{command: [...], dir, secrets: [...], environment, project_dir, timeout_seconds}`.
+- Pass `command` as an argv array (e.g., `["go", "test", "./..."]` or `["pytest", "tests/integration"]`). `run_with_secrets` executes directly with **no shell wrapper** and blocks env-dumping commands (`env`, `printenv`, `set`, `op read`, `--reveal`, etc.).
+- `secrets` accepts manifest aliases (e.g., `["OPENAI_API_KEY"]`) or allowlisted `op://` refs; `environment` accepts an allowlisted Environment ID or name.
+- Resolved secrets are injected into the child process's in-memory environment only and multi-encoding scrubbed from both `stdout` and `stderr`.
+- **Honest scope note:** Code inside the child process can still read its own environment during execution, so prefer `authenticated_http` for single API requests and run only trusted commands/test targets.
+
+### Step 4 — Website logins (`find_login_hint` + pause-and-resume)
+
+Never retrieve, paste, or type passwords, passkeys, or TOTP codes into a browser:
+
+1. Optionally call `find_login_hint` with `domain` (e.g., `"github.com"`). It searches allowlisted vaults for matching `Login` items and returns **only** `{vault_title, item_title, url}` — never usernames, passwords, or TOTP codes.
+2. Share the vault/item hint with the user and pause so the user can sign in directly in the browser (using 1Password's own browser extension/autofill), then resume once they confirm login is complete.
+
+### Step 5 — Handling default-deny policy blocks (`agy-1pass policy`)
+
+`${PLUGIN_DATA}/policy.json` starts empty (**default-deny**). Never hand-edit `policy.json` on the user's behalf. When `PLUGIN_DATA` is unset in a standalone terminal, `agy-1pass` automatically detects a globally installed Antigravity plugin (`~/.gemini/config/plugins/agy-1pass`) and targets `~/.gemini/antigravity/plugin_data/agy-1pass/policy.json` (pass `--policy <path>` to override). When a tool reports that an account, vault, Environment, or egress host is not configured or allowlisted, give the user the exact CLI commands to inspect and approve access:
+
+```bash
+# Check installation, 1Password Desktop IPC, active policy path, and resolution source
+agy-1pass doctor
+
+# Initialize policy.json (if not yet created)
+agy-1pass policy init
+
+# Interactively auto-detect and verify your 1Password Desktop Account ID (recommended — avoids curly apostrophe ’ vs ' mismatches)
+agy-1pass policy set-account
+# Or set manually (verified live with automatic ' ↔ ’ retry; pass --no-verify for offline/headless setup):
+# agy-1pass policy set-account "My Account"
+
+# Allowlist a vault (ID or name) and/or Environment (ID or name)
+agy-1pass policy allow-vault Dev
+agy-1pass policy allow-env my-app-dev
+
+# Approve an egress hostname for an alias or op:// reference
+agy-1pass policy allow-host OPENAI_API_KEY api.openai.com
+
+# Inspect the active allowlist (never prints secret values)
+agy-1pass policy show
+```
+
+After the user approves the policy change, retry the original `agy-1pass_broker` tool call.

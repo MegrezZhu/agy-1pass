@@ -1,0 +1,36 @@
+{
+  "mcpServers": {
+    "1password": {
+      "command": "1password-mcp"
+    },
+    "broker": {
+      "command": "agy-1pass",
+      "args": [
+        "mcp"
+      ],
+      "tools": {
+        "list_environments": {
+          "eager": true
+        },
+        "list_environment_secrets": {
+          "eager": true
+        },
+        "search_secrets": {
+          "eager": true
+        },
+        "find_login_hint": {
+          "eager": true
+        },
+        "inspect_manifest": {
+          "eager": true
+        },
+        "authenticated_http": {
+          "eager": true
+        },
+        "run_with_secrets": {
+          "eager": true
+        }
+      }
+    }
+  }
+}

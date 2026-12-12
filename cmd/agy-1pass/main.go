@@ -1,0 +1,735 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/netip"
+	"os"
+	"os/exec"
+	"os/signal"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+	"unicode"
+
+	"agy-1pass/internal/hook"
+	"agy-1pass/internal/mcpserver"
+	"agy-1pass/internal/opclient"
+	"agy-1pass/internal/policy"
+)
+
+// Version is the build version of agy-1pass (can be overridden via -ldflags).
+var Version = "0.1.0"
+
+const internalVerifySubcommand = "__verify-desktop-account"
+
+// cliDeps groups external 1Password detection/validation hooks for deterministic CLI tests.
+type cliDeps struct {
+	detectViaMCP      func(ctx context.Context) (*opclient.DetectedAccount, error)
+	detectViaOPCLI    func(ctx context.Context) ([]opclient.DetectedAccount, error)
+	validateAccount   opclient.ValidateFunc
+	retryValidateAcct opclient.ValidateFunc
+}
+
+func defaultCLIDeps() cliDeps {
+	return cliDeps{
+		detectViaMCP:      opclient.DetectAccountViaMCP,
+		detectViaOPCLI:    opclient.DetectAccountsViaOPCLI,
+		validateAccount:   opclient.ValidateDesktopAccount,
+		retryValidateAcct: validateDesktopAccountInSubprocess,
+	}
+}
+
+func main() {
+	// Ensure default stdlib logger never pollutes stdout (critical for stdio MCP and PreToolUse hook).
+	log.SetOutput(os.Stderr)
+
+	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
+}
+
+func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	return runWithDeps(args, stdin, stdout, stderr, defaultCLIDeps())
+}
+
+func runWithDeps(args []string, stdin io.Reader, stdout, stderr io.Writer, deps cliDeps) int {
+	if len(args) == 0 {
+		printUsage(stderr)
+		return 2
+	}
+
+	// Fast path for Antigravity PreToolUse hook: zero flag parsing, zero SDK or policy reads.
+	if args[0] == "hook" {
+		if err := hook.Run(stdin, stdout); err != nil {
+			fmt.Fprintf(stderr, "agy-1pass hook error: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+
+	// Hidden internal helper used by retry validation so each desktop account retry runs
+	// in a fresh process (working around onepassword-sdk-go v0.5.0's singleton coreLib.accountName).
+	if args[0] == internalVerifySubcommand {
+		data, err := io.ReadAll(io.LimitReader(stdin, 4096))
+		if err != nil {
+			fmt.Fprintf(stderr, "read account candidate: %v\n", err)
+			return 1
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		if err := opclient.ValidateDesktopAccount(ctx, string(data)); err != nil {
+			fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+		return 0
+	}
+
+	// Extract optional global --policy <path> flag from anywhere before subcommand dispatch
+	// (subcommand-local --policy is also supported inside policy/doctor).
+	explicitPolicy, rest, err := extractPolicyFlag(args)
+	if err != nil {
+		fmt.Fprintf(stderr, "agy-1pass error: %v\n", err)
+		return 2
+	}
+	if len(rest) == 0 {
+		printUsage(stderr)
+		return 2
+	}
+
+	switch rest[0] {
+	case "mcp":
+		if err := runMCP(explicitPolicy, stderr); err != nil {
+			fmt.Fprintf(stderr, "agy-1pass mcp error: %v\n", err)
+			return 1
+		}
+		return 0
+
+	case "policy":
+		if err := runPolicy(rest[1:], explicitPolicy, stdin, stdout, stderr, deps); err != nil {
+			fmt.Fprintf(stderr, "agy-1pass policy error: %v\n", err)
+			return 1
+		}
+		return 0
+
+	case "doctor":
+		if len(rest) > 1 {
+			fmt.Fprintf(stderr, "agy-1pass doctor error: unexpected argument %q\n", rest[1])
+			return 2
+		}
+		if err := runDoctor(explicitPolicy, stdout); err != nil {
+			fmt.Fprintf(stderr, "agy-1pass doctor error: %v\n", err)
+			return 1
+		}
+		return 0
+
+	case "version", "--version", "-v":
+		fmt.Fprintf(stdout, "agy-1pass %s\n", Version)
+		return 0
+
+	case "help", "--help", "-h":
+		printUsage(stdout)
+		return 0
+
+	default:
+		fmt.Fprintf(stderr, "unknown subcommand: %q\n\n", rest[0])
+		printUsage(stderr)
+		return 2
+	}
+}
+
+func extractPolicyFlag(args []string) (explicitPolicy string, remaining []string, err error) {
+	remaining = make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			remaining = append(remaining, args[i:]...)
+			break
+		}
+		if arg == "--policy" {
+			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
+				return "", nil, errors.New("--policy requires a file path argument")
+			}
+			explicitPolicy = strings.TrimSpace(args[i+1])
+			i++
+			continue
+		}
+		if strings.HasPrefix(arg, "--policy=") {
+			val := strings.TrimSpace(strings.TrimPrefix(arg, "--policy="))
+			if val == "" {
+				return "", nil, errors.New("--policy requires a non-empty file path")
+			}
+			explicitPolicy = val
+			continue
+		}
+		remaining = append(remaining, arg)
+	}
+	return explicitPolicy, remaining, nil
+}
+
+func runMCP(explicitPolicy string, stderr io.Writer) error {
+	log.SetOutput(stderr)
+
+	policyPath, _ := policy.ResolvePolicyPath(explicitPolicy)
+	client := opclient.NewSDKClient(opclient.AuthConfig{
+		AccountNameFunc: func() string {
+			pol, err := policy.LoadPolicy(policyPath)
+			if err != nil {
+				return ""
+			}
+			return pol.DefaultAccount
+		},
+		IntegrationName:    opclient.DefaultIntegrationName,
+		IntegrationVersion: Version,
+	})
+
+	broker, err := mcpserver.New(mcpserver.Config{
+		PolicyPath: policyPath,
+		OpClient:   client,
+	})
+	if err != nil {
+		return err
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if err := broker.RunStdio(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		return err
+	}
+	return nil
+}
+
+func runPolicy(args []string, explicitPolicy string, stdin io.Reader, stdout, stderr io.Writer, deps cliDeps) error {
+	if len(args) == 0 {
+		printPolicyUsage(stderr)
+		return errors.New("missing policy subcommand")
+	}
+
+	policyPath, policySource := policy.ResolvePolicyPath(explicitPolicy)
+
+	switch args[0] {
+	case "show":
+		pol, err := policy.LoadPolicy(policyPath)
+		if err != nil {
+			return err
+		}
+		exists := fileExists(policyPath)
+		data, err := json.MarshalIndent(pol, "", "  ")
+		if err != nil {
+			return err
+		}
+		status := "present"
+		if !exists {
+			status = "not initialized (default-deny)"
+		}
+		fmt.Fprintf(stdout, "Policy path: %s (%s; source: %s)\n%s\n", policyPath, status, policySource, string(data))
+		return nil
+
+	case "init":
+		if fileExists(policyPath) {
+			if _, err := policy.LoadPolicy(policyPath); err != nil {
+				return fmt.Errorf("policy file already exists at %q but is invalid: %w", policyPath, err)
+			}
+			fmt.Fprintf(stdout, "Policy already exists at %s (run `agy-1pass policy show` to inspect)\n", policyPath)
+			return nil
+		}
+		pol := &policy.Policy{
+			AllowedVaults:       []string{},
+			AllowedEnvironments: []string{},
+			AllowedHosts:        map[string][]string{},
+		}
+		if err := policy.SavePolicy(policyPath, pol); err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "Initialized default-deny policy at %s\n", policyPath)
+		return nil
+
+	case "set-account":
+		return runPolicySetAccount(args[1:], policyPath, stdin, stdout, stderr, deps)
+
+	case "allow-vault":
+		if len(args) != 2 || strings.TrimSpace(args[1]) == "" {
+			return errors.New("usage: agy-1pass policy allow-vault <vault-id-or-name>")
+		}
+		vault := strings.TrimSpace(args[1])
+		if vault == "*" {
+			return errors.New("refusing wildcard \"*\" vault allowlist: specify an explicit vault ID or name")
+		}
+		pol, err := policy.LoadPolicy(policyPath)
+		if err != nil {
+			return err
+		}
+		pol.AllowedVaults = appendUnique(pol.AllowedVaults, vault)
+		if err := policy.SavePolicy(policyPath, pol); err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "Allowlisted vault %q in %s\n", vault, policyPath)
+		return nil
+
+	case "allow-env":
+		if len(args) != 2 || strings.TrimSpace(args[1]) == "" {
+			return errors.New("usage: agy-1pass policy allow-env <env-id-or-name>")
+		}
+		env := strings.TrimSpace(args[1])
+		if env == "*" {
+			return errors.New("refusing wildcard \"*\" Environment allowlist: specify an explicit Environment ID or name")
+		}
+		pol, err := policy.LoadPolicy(policyPath)
+		if err != nil {
+			return err
+		}
+		pol.AllowedEnvironments = appendUnique(pol.AllowedEnvironments, env)
+		if err := policy.SavePolicy(policyPath, pol); err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "Allowlisted Environment %q in %s\n", env, policyPath)
+		return nil
+
+	case "allow-host":
+		if len(args) != 3 || strings.TrimSpace(args[1]) == "" || strings.TrimSpace(args[2]) == "" {
+			return errors.New("usage: agy-1pass policy allow-host <alias-or-ref> <hostname>")
+		}
+		key := strings.TrimSpace(args[1])
+		if strings.HasPrefix(key, "op://") {
+			if _, err := policy.ParseOpRef(key); err != nil {
+				return fmt.Errorf("invalid op:// reference %q: %w", key, err)
+			}
+		}
+		hostPat, err := validateHostPattern(args[2])
+		if err != nil {
+			return err
+		}
+		pol, err := policy.LoadPolicy(policyPath)
+		if err != nil {
+			return err
+		}
+		if pol.AllowedHosts == nil {
+			pol.AllowedHosts = make(map[string][]string)
+		}
+		pol.AllowedHosts[key] = appendUniqueFold(pol.AllowedHosts[key], hostPat)
+		if err := policy.SavePolicy(policyPath, pol); err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "Allowlisted host %q for %q in %s\n", hostPat, key, policyPath)
+		return nil
+
+	case "help", "--help", "-h":
+		printPolicyUsage(stdout)
+		return nil
+
+	default:
+		printPolicyUsage(stderr)
+		return fmt.Errorf("unknown policy subcommand: %q", args[0])
+	}
+}
+
+func runPolicySetAccount(args []string, policyPath string, stdin io.Reader, stdout, stderr io.Writer, deps cliDeps) error {
+	var detectFlag bool
+	var noVerify bool
+	var positional []string
+
+	for _, a := range args {
+		switch a {
+		case "--detect":
+			detectFlag = true
+		case "--no-verify":
+			noVerify = true
+		default:
+			if strings.HasPrefix(a, "-") {
+				return fmt.Errorf("unknown flag for set-account: %q (supported: --detect, --no-verify, --policy <path>)", a)
+			}
+			positional = append(positional, a)
+		}
+	}
+
+	if len(positional) > 1 {
+		return errors.New("usage: agy-1pass policy set-account [--detect | --no-verify] [<account-name-or-id>]")
+	}
+	if detectFlag && len(positional) > 0 {
+		return errors.New("cannot specify both --detect and an explicit account name")
+	}
+	if detectFlag && noVerify {
+		return errors.New("--no-verify cannot be combined with --detect")
+	}
+
+	validateOpts := opclient.ValidateOptions{
+		ValidateFunc:      deps.validateAccount,
+		RetryValidateFunc: deps.retryValidateAcct,
+	}
+
+	// Auto-detect mode: no positional argument or --detect.
+	if detectFlag || len(positional) == 0 {
+		if noVerify {
+			return errors.New("--no-verify requires an explicit <account-name-or-id>")
+		}
+		return runPolicySetAccountDetect(policyPath, stdin, stdout, stderr, deps, validateOpts)
+	}
+
+	account := strings.TrimSpace(positional[0])
+	if account == "" {
+		return errors.New("account name or ID must not be empty")
+	}
+
+	pol, err := policy.LoadPolicy(policyPath)
+	if err != nil {
+		return err
+	}
+
+	if noVerify {
+		pol.DefaultAccount = account
+		if err := policy.SavePolicy(policyPath, pol); err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "Set defaultAccount=%q in %s (verification skipped via --no-verify)\n", account, policyPath)
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	resolved, usedAlt, err := opclient.ValidateDesktopAccountWithRetry(ctx, account, validateOpts)
+	if err != nil {
+		return err
+	}
+
+	pol.DefaultAccount = resolved
+	if err := policy.SavePolicy(policyPath, pol); err != nil {
+		return err
+	}
+
+	if usedAlt {
+		if strings.ContainsRune(resolved, '\u2019') {
+			fmt.Fprintf(stdout, "Verified and saved defaultAccount=%q using curly apostrophe (\u2019) in %s\n", resolved, policyPath)
+		} else {
+			fmt.Fprintf(stdout, "Verified and saved defaultAccount=%q using ASCII apostrophe (') in %s\n", resolved, policyPath)
+		}
+		return nil
+	}
+	fmt.Fprintf(stdout, "Verified and saved defaultAccount=%q in %s\n", resolved, policyPath)
+	return nil
+}
+
+func runPolicySetAccountDetect(
+	policyPath string,
+	stdin io.Reader,
+	stdout, stderr io.Writer,
+	deps cliDeps,
+	validateOpts opclient.ValidateOptions,
+) error {
+	pol, err := policy.LoadPolicy(policyPath)
+	if err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), opclient.DefaultMCPDetectTimeout)
+	defer cancel()
+
+	detectMCP := deps.detectViaMCP
+	if detectMCP == nil {
+		detectMCP = opclient.DetectAccountViaMCP
+	}
+	detectOP := deps.detectViaOPCLI
+	if detectOP == nil {
+		detectOP = opclient.DetectAccountsViaOPCLI
+	}
+
+	fmt.Fprintln(stderr, "Detecting 1Password Desktop account via 1password-mcp (approve in 1Password Desktop if prompted)...")
+	detected, err := detectMCP(ctx)
+	if err != nil {
+		if !errors.Is(err, opclient.ErrMCPNotFound) {
+			return fmt.Errorf("auto-detect via 1password-mcp failed: %w", err)
+		}
+
+		// Fallback to `op account list --format json` when 1password-mcp is not on PATH.
+		accounts, opErr := detectOP(ctx)
+		if opErr != nil {
+			if errors.Is(opErr, opclient.ErrOPCLINotFound) {
+				return errors.New(
+					"cannot auto-detect 1Password account: neither `1password-mcp` nor `op` CLI was found on PATH.\n" +
+						"Enable 1Password Desktop > Settings > Developer > Integrate with MCP clients (recommended), " +
+						"or pass your account name/ID explicitly: `agy-1pass policy set-account \"<account-name-or-id>\"`",
+				)
+			}
+			return fmt.Errorf("fallback auto-detect via `op account list` failed: %w", opErr)
+		}
+		if len(accounts) == 0 {
+			return errors.New("`op account list` returned no signed-in 1Password accounts; sign into 1Password or pass `<account-name-or-id>` explicitly")
+		}
+
+		chosen, pickErr := pickDetectedAccount(accounts, stdin, stderr)
+		if pickErr != nil {
+			return pickErr
+		}
+		detected = &chosen
+	}
+
+	verified, err := opclient.SelectAndValidateDetectedAccount(ctx, detected, validateOpts)
+	if err != nil {
+		return fmt.Errorf("detected account (%s) failed 1Password Desktop SDK validation: %w", formatDetectedLabel(*detected), err)
+	}
+
+	pol.DefaultAccount = verified
+	if err := policy.SavePolicy(policyPath, pol); err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "Verified and saved defaultAccount=%q (detected via %s) in %s\n", verified, detected.Source, policyPath)
+	return nil
+}
+
+func pickDetectedAccount(accounts []opclient.DetectedAccount, stdin io.Reader, stderr io.Writer) (opclient.DetectedAccount, error) {
+	if len(accounts) == 1 {
+		fmt.Fprintf(stderr, "Found 1Password account via op CLI: %s\n", formatDetectedLabel(accounts[0]))
+		return accounts[0], nil
+	}
+
+	fmt.Fprintln(stderr, "Multiple 1Password accounts found via op CLI:")
+	for i, acct := range accounts {
+		fmt.Fprintf(stderr, "  %d) %s\n", i+1, formatDetectedLabel(acct))
+	}
+	fmt.Fprintf(stderr, "Select account [1-%d]: ", len(accounts))
+
+	reader := bufio.NewReader(stdin)
+	line, err := reader.ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return opclient.DetectedAccount{}, fmt.Errorf("read account selection: %w", err)
+	}
+	choiceStr := strings.TrimSpace(line)
+	idx, convErr := strconv.Atoi(choiceStr)
+	if convErr != nil || idx < 1 || idx > len(accounts) {
+		return opclient.DetectedAccount{}, fmt.Errorf("invalid selection %q: enter a number between 1 and %d", choiceStr, len(accounts))
+	}
+	return accounts[idx-1], nil
+}
+
+func formatDetectedLabel(a opclient.DetectedAccount) string {
+	var parts []string
+	if a.AccountName != "" {
+		parts = append(parts, a.AccountName)
+	}
+	if a.URL != "" {
+		parts = append(parts, a.URL)
+	}
+	if a.Email != "" {
+		parts = append(parts, a.Email)
+	}
+	if a.AccountID != "" {
+		parts = append(parts, "id="+a.AccountID)
+	}
+	if len(parts) == 0 {
+		return "(unknown)"
+	}
+	return strings.Join(parts, ", ")
+}
+
+func validateDesktopAccountInSubprocess(ctx context.Context, account string) error {
+	exe, err := os.Executable()
+	if err != nil {
+		return opclient.ValidateDesktopAccount(ctx, account)
+	}
+	cmd := exec.CommandContext(ctx, exe, internalVerifySubcommand)
+	cmd.Stdin = strings.NewReader(account)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg != "" {
+			return errors.New(msg)
+		}
+		return err
+	}
+	return nil
+}
+
+func runDoctor(explicitPolicy string, stdout io.Writer) error {
+	fmt.Fprintf(stdout, "agy-1pass doctor (read-only)\n")
+	fmt.Fprintf(stdout, "----------------------------\n")
+	fmt.Fprintf(stdout, "Version:      %s\n", Version)
+	fmt.Fprintf(stdout, "OS/Arch:      %s/%s\n", runtime.GOOS, runtime.GOARCH)
+	fmt.Fprintf(stdout, "Go runtime:   %s\n", runtime.Version())
+	if exe, err := os.Executable(); err == nil {
+		fmt.Fprintf(stdout, "Executable:   %s\n", exe)
+	}
+
+	if mcpPath, err := exec.LookPath("1password-mcp"); err == nil {
+		fmt.Fprintf(stdout, "1password-mcp: found (%s)\n", mcpPath)
+	} else {
+		fmt.Fprintf(stdout, "1password-mcp: NOT found on PATH (optional for Environments MCP & account auto-detect; enable in 1Password Desktop > Settings > Developer > Integrate with MCP clients)\n")
+	}
+
+	ipcPath, searched := opclient.FindDesktopIPCLibrary()
+	if ipcPath != "" {
+		fmt.Fprintf(stdout, "SDK IPC lib:  found (%s)\n", ipcPath)
+	} else {
+		fmt.Fprintf(stdout, "SDK IPC lib:  NOT found (checked: %s)\n", strings.Join(searched, ", "))
+	}
+
+	pluginData := strings.TrimSpace(os.Getenv(policy.EnvPluginData))
+	if pluginData != "" {
+		fmt.Fprintf(stdout, "PLUGIN_DATA:  %s\n", pluginData)
+	} else {
+		fmt.Fprintf(stdout, "PLUGIN_DATA:  not set\n")
+	}
+
+	policyPath, policySource := policy.ResolvePolicyPath(explicitPolicy)
+	fmt.Fprintf(stdout, "Policy path:  %s (%s)\n", policyPath, policySource)
+
+	exists := fileExists(policyPath)
+	pol, err := policy.LoadPolicy(policyPath)
+	if err != nil {
+		fmt.Fprintf(stdout, "Policy state: ERROR (fail-closed): %v\n", err)
+	} else if !exists {
+		fmt.Fprintf(stdout, "Policy state: not created yet (default-deny; run `agy-1pass policy init`)\n")
+	} else {
+		fmt.Fprintf(stdout, "Policy state: loaded (valid JSON)\n")
+	}
+
+	if pol != nil {
+		if pol.DefaultAccount != "" {
+			fmt.Fprintf(stdout, "Default acct: %s\n", pol.DefaultAccount)
+		} else {
+			fmt.Fprintf(stdout, "Default acct: not set (run `agy-1pass policy set-account` to auto-detect)\n")
+		}
+		fmt.Fprintf(stdout, "Vaults (%d):   %s\n", len(pol.AllowedVaults), formatList(pol.AllowedVaults))
+		fmt.Fprintf(stdout, "Envs (%d):     %s\n", len(pol.AllowedEnvironments), formatList(pol.AllowedEnvironments))
+		fmt.Fprintf(stdout, "Host rules:   %d binding(s)\n", len(pol.AllowedHosts))
+		if len(pol.AllowedHosts) > 0 {
+			keys := make([]string, 0, len(pol.AllowedHosts))
+			for k := range pol.AllowedHosts {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				fmt.Fprintf(stdout, "  - %s -> %s\n", k, strings.Join(pol.AllowedHosts[k], ", "))
+			}
+		}
+	}
+
+	// SECURITY: Never print secret token values — report set/unset status only.
+	if acctEnv := strings.TrimSpace(os.Getenv(opclient.EnvAccountName)); acctEnv != "" {
+		fmt.Fprintf(stdout, "%s: set (%s)\n", opclient.EnvAccountName, acctEnv)
+	} else {
+		fmt.Fprintf(stdout, "%s: not set\n", opclient.EnvAccountName)
+	}
+	if strings.TrimSpace(os.Getenv(opclient.EnvServiceAccountToken)) != "" {
+		fmt.Fprintf(stdout, "%s: set (value redacted)\n", opclient.EnvServiceAccountToken)
+	} else {
+		fmt.Fprintf(stdout, "%s: not set\n", opclient.EnvServiceAccountToken)
+	}
+
+	return nil
+}
+
+func validateHostPattern(raw string) (string, error) {
+	pat := strings.TrimSpace(strings.ToLower(raw))
+	if pat == "" {
+		return "", errors.New("hostname must not be empty")
+	}
+	for _, r := range pat {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			return "", fmt.Errorf("hostname %q contains whitespace or control characters", raw)
+		}
+	}
+	if strings.Contains(pat, "://") || strings.ContainsAny(pat, "/\\@?") {
+		return "", fmt.Errorf("hostname %q must be a bare host or single-level wildcard (e.g. api.openai.com or *.example.com), not a URL", raw)
+	}
+	if pat == "*" {
+		return "", errors.New("blanket wildcard \"*\" hostnames are forbidden; specify an exact host (e.g. api.openai.com) or strict single-level subdomain (*.example.com)")
+	}
+
+	if !strings.ContainsRune(pat, '*') {
+		if h, _, err := net.SplitHostPort(pat); err == nil {
+			pat = h
+		} else if strings.HasPrefix(pat, "[") && strings.HasSuffix(pat, "]") {
+			pat = pat[1 : len(pat)-1]
+		}
+		pat = strings.TrimSuffix(pat, ".")
+		if pat == "" {
+			return "", fmt.Errorf("invalid hostname %q", raw)
+		}
+		if _, err := netip.ParseAddr(pat); err != nil {
+			if strings.ContainsRune(pat, ':') || strings.HasPrefix(pat, ".") || strings.HasSuffix(pat, ".") || strings.Contains(pat, "..") {
+				return "", fmt.Errorf("invalid hostname %q", raw)
+			}
+		}
+		return pat, nil
+	}
+
+	pat = strings.TrimSuffix(pat, ".")
+	if strings.ContainsRune(pat, ':') || !strings.HasPrefix(pat, "*.") {
+		return "", fmt.Errorf("invalid wildcard host pattern %q: only strict single-level subdomain patterns like *.example.com are allowed", raw)
+	}
+	base := pat[2:]
+	if base == "" || strings.ContainsRune(base, '*') || strings.HasPrefix(base, ".") || strings.HasSuffix(base, ".") || strings.Contains(base, "..") || !strings.ContainsRune(base, '.') {
+		return "", fmt.Errorf("invalid wildcard host pattern %q: base domain must have at least two DNS labels (e.g. *.example.com)", raw)
+	}
+	return pat, nil
+}
+
+func appendUnique(slice []string, item string) []string {
+	for _, existing := range slice {
+		if existing == item {
+			return slice
+		}
+	}
+	return append(slice, item)
+}
+
+func appendUniqueFold(slice []string, item string) []string {
+	for _, existing := range slice {
+		if strings.EqualFold(existing, item) {
+			return slice
+		}
+	}
+	return append(slice, item)
+}
+
+func formatList(items []string) string {
+	if len(items) == 0 {
+		return "(none - default-deny)"
+	}
+	return strings.Join(items, ", ")
+}
+
+func fileExists(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
+}
+
+func printUsage(w io.Writer) {
+	fmt.Fprintf(w, `agy-1pass %s - Secretless 1Password broker & PreToolUse guardrail for Antigravity
+
+Usage:
+  agy-1pass [--policy <path>] <command> [args]
+
+Commands:
+  mcp                         Start the stdio MCP secretless broker server (logs to stderr)
+  hook                        Run Antigravity PreToolUse guardrail (reads stdin JSON, writes stdout JSON)
+  policy <subcommand> [args]  Inspect or update local default-deny policy.json
+  doctor                      Read-only environment, IPC library, and policy health check
+  version                     Print version string
+
+Global Flags:
+  --policy <path>             Override policy.json path (highest precedence over PLUGIN_DATA and auto-detect)
+`, Version)
+}
+
+func printPolicyUsage(w io.Writer) {
+	fmt.Fprintf(w, `Usage:
+  agy-1pass policy [--policy <path>] show
+  agy-1pass policy [--policy <path>] init
+  agy-1pass policy [--policy <path>] set-account [--detect]
+  agy-1pass policy [--policy <path>] set-account [--no-verify] <account-name-or-id>
+  agy-1pass policy [--policy <path>] allow-vault <vault-id-or-name>
+  agy-1pass policy [--policy <path>] allow-env <env-id-or-name>
+  agy-1pass policy [--policy <path>] allow-host <alias-or-ref> <hostname>
+`)
+}
