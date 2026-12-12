@@ -26,9 +26,23 @@ A native **Google Antigravity** plugin providing secretless 1Password integratio
    - Enable **Settings > Developer > Integrate with MCP clients** (required for `1password-mcp`; on macOS 27+, also grant *"Data shared by 1Password"* under **System Settings > Privacy & Security > Files & Folders**).
    - Enable **Settings > Developer > Integrate with other apps** (enables local Desktop App IPC integration used by `onepassword-sdk-go` via Windows Hello, Touch ID, or Linux PolKit).
    - *(Optional headless fallback)*: Set `OP_SERVICE_ACCOUNT_TOKEN` to authenticate via a scoped 1Password Service Account instead of Desktop App integration.
-2. **Go 1.24+** (tested on Go 1.27.x) to build the `agy-1pass` binary.
+2. **Go 1.24+** (tested on Go 1.27.x) — only needed if building from source instead of installing a pre-built GitHub Release.
 
-## Build & Install onto `PATH`
+## Installing from GitHub Releases (Pre-Built Binaries)
+
+Each tagged release (`v*`) publishes pre-built archives for all 5 supported targets, SHA-256 checksums, and standalone plugin bundles:
+
+- **Platform archives:** `agy-1pass_<tag>_<os>_<arch>.tar.gz` (`linux/amd64`, `linux/arm64`, `darwin/arm64`, `darwin/amd64`) and `agy-1pass_<tag>_windows_amd64.zip` (`windows/amd64`).
+- **Verification & standalone plugin bundles:** `checksums.txt`, `agy-1pass-plugin_<tag>.tar.gz`, and `agy-1pass-plugin_<tag>.zip`.
+
+Each platform archive contains both:
+
+1. The **`agy-1pass`** (or **`agy-1pass.exe`**) binary — place it in a directory on your `PATH`.
+2. The thin **`plugin/`** bundle — copy its contents into `~/.gemini/config/plugins/agy-1pass` (global, recommended; Windows: `%USERPROFILE%\.gemini\config\plugins\agy-1pass`) or `<your-repo>/.agents/plugins/agy-1pass` (workspace-scoped).
+
+After verifying `checksums.txt` and unpacking, run `agy-1pass version` and `agy-1pass doctor`.
+
+## Build & Install onto `PATH` (From Source)
 
 ### Option 1: `go install`
 
@@ -150,3 +164,15 @@ No local tool can turn a hostile local subprocess into a hardware enclave. `agy-
 | `agy-1pass policy [--policy <path>] allow-host <alias-or-ref> <hostname>` | Approve an egress hostname for an alias or `op://` ref. |
 | `agy-1pass doctor [--policy <path>]` | Read-only health check (OS/arch, Go version, `1password-mcp`, native SDK IPC library, active policy path + resolution source, and allowlist summary). |
 | `agy-1pass version` | Print `agy-1pass` version information. |
+
+## CI & Cutting a Release (Maintainers)
+
+- **CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)):** Runs on pushes and pull requests to `main` on Linux (`CGO_ENABLED=1`, `go vet ./...`, `go test -race -count=1 ./...`) and Windows (`CGO_ENABLED=0`, `go vet ./...`, `go test -count=1 ./...`), plus a `validate-plugin` job that checks all plugin JSON/example files (valid JSON, strict UTF-8 without BOM), `assets/logo.svg` XML, `rules/AGENTS.md` (no YAML frontmatter), and `skills/*/SKILL.md` frontmatter. Push CI intentionally skips macOS runners to conserve private-repo free-tier minutes.
+- **Release ([`.github/workflows/release.yml`](.github/workflows/release.yml)):** Free, native GitHub Actions workflow using only the built-in `GITHUB_TOKEN` (no paid licenses or extra secrets). Trigger a release by pushing a semver tag:
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+The release workflow builds all 5 OS/arch targets natively (`CGO_ENABLED=1` on Linux and macOS, `CGO_ENABLED=0` on Windows), injects the tag version via `-ldflags`, packages each platform archive (`agy-1pass` binary + thin `plugin/` bundle) alongside standalone `agy-1pass-plugin_<tag>.{tar.gz,zip}` bundles, generates SHA-256 `checksums.txt`, and publishes a GitHub Release with auto-generated release notes.

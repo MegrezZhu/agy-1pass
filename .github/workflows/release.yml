@@ -1,0 +1,219 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.goos }}/${{ matrix.goarch }})
+    runs-on: ${{ matrix.runs_on }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            runs_on: ubuntu-latest
+            cgo_enabled: "1"
+            cc: ""
+            cgo_cflags: ""
+            cgo_ldflags: ""
+            ext: ""
+            archive: "tar.gz"
+          - goos: linux
+            goarch: arm64
+            runs_on: ubuntu-latest
+            cgo_enabled: "1"
+            cc: "aarch64-linux-gnu-gcc"
+            cgo_cflags: ""
+            cgo_ldflags: ""
+            ext: ""
+            archive: "tar.gz"
+          - goos: darwin
+            goarch: arm64
+            runs_on: macos-latest
+            cgo_enabled: "1"
+            cc: ""
+            cgo_cflags: ""
+            cgo_ldflags: ""
+            ext: ""
+            archive: "tar.gz"
+          - goos: darwin
+            goarch: amd64
+            runs_on: macos-latest
+            cgo_enabled: "1"
+            cc: ""
+            cgo_cflags: "-arch x86_64"
+            cgo_ldflags: "-arch x86_64"
+            ext: ""
+            archive: "tar.gz"
+          - goos: windows
+            goarch: amd64
+            runs_on: windows-latest
+            cgo_enabled: "0"
+            cc: ""
+            cgo_cflags: ""
+            cgo_ldflags: ""
+            ext: ".exe"
+            archive: "zip"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install Linux ARM64 cross-compiler
+        if: matrix.goos == 'linux' && matrix.goarch == 'arm64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+
+      - name: Build binary and stage thin plugin bundle
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: ${{ matrix.cgo_enabled }}
+          TARGET_CC: ${{ matrix.cc }}
+          TARGET_CGO_CFLAGS: ${{ matrix.cgo_cflags }}
+          TARGET_CGO_LDFLAGS: ${{ matrix.cgo_ldflags }}
+          BIN_EXT: ${{ matrix.ext }}
+        run: |
+          set -euo pipefail
+          VERSION="${RELEASE_TAG#v}"
+          if [ -n "${TARGET_CC}" ]; then
+            export CC="${TARGET_CC}"
+          fi
+          if [ -n "${TARGET_CGO_CFLAGS}" ]; then
+            export CGO_CFLAGS="${TARGET_CGO_CFLAGS}"
+          fi
+          if [ -n "${TARGET_CGO_LDFLAGS}" ]; then
+            export CGO_LDFLAGS="${TARGET_CGO_LDFLAGS}"
+          fi
+
+          STAGE_DIR="dist/stage"
+          mkdir -p "${STAGE_DIR}/plugin/assets" \
+                   "${STAGE_DIR}/plugin/rules" \
+                   "${STAGE_DIR}/plugin/skills/1password-environments" \
+                   "${STAGE_DIR}/plugin/skills/1password-secrets"
+
+          go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" \
+            -o "${STAGE_DIR}/agy-1pass${BIN_EXT}" ./cmd/agy-1pass
+
+          if [ -z "${BIN_EXT}" ]; then
+            chmod 0755 "${STAGE_DIR}/agy-1pass"
+          fi
+
+          cp plugin.json mcp_config.json hooks.json README.md "${STAGE_DIR}/plugin/"
+          cp assets/logo.svg "${STAGE_DIR}/plugin/assets/"
+          cp rules/AGENTS.md "${STAGE_DIR}/plugin/rules/"
+          cp skills/1password-environments/SKILL.md "${STAGE_DIR}/plugin/skills/1password-environments/"
+          cp skills/1password-secrets/SKILL.md "${STAGE_DIR}/plugin/skills/1password-secrets/"
+
+      - name: Package Unix tar.gz archive
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          TARGET_OS: ${{ matrix.goos }}
+          TARGET_ARCH: ${{ matrix.goarch }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/artifacts
+          ARCHIVE="agy-1pass_${RELEASE_TAG}_${TARGET_OS}_${TARGET_ARCH}.tar.gz"
+          tar -C dist/stage -czf "dist/artifacts/${ARCHIVE}" agy-1pass plugin
+
+      - name: Package Windows zip archive
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          TARGET_OS: ${{ matrix.goos }}
+          TARGET_ARCH: ${{ matrix.goarch }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path "dist/artifacts" | Out-Null
+          $archive = "agy-1pass_$($env:RELEASE_TAG)_$($env:TARGET_OS)_$($env:TARGET_ARCH).zip"
+          Compress-Archive -Path "dist/stage/agy-1pass.exe", "dist/stage/plugin" -DestinationPath "dist/artifacts/$archive" -Force
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/artifacts/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all platform archives
+        uses: actions/download-artifact@v4
+        with:
+          path: dist/release
+          pattern: release-*
+          merge-multiple: true
+
+      - name: Package standalone plugin bundles and generate checksums.txt
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          PLUGIN_STAGE="dist/plugin-stage/agy-1pass"
+          mkdir -p "${PLUGIN_STAGE}/assets" \
+                   "${PLUGIN_STAGE}/rules" \
+                   "${PLUGIN_STAGE}/skills/1password-environments" \
+                   "${PLUGIN_STAGE}/skills/1password-secrets"
+
+          cp plugin.json mcp_config.json hooks.json README.md "${PLUGIN_STAGE}/"
+          cp assets/logo.svg "${PLUGIN_STAGE}/assets/"
+          cp rules/AGENTS.md "${PLUGIN_STAGE}/rules/"
+          cp skills/1password-environments/SKILL.md "${PLUGIN_STAGE}/skills/1password-environments/"
+          cp skills/1password-secrets/SKILL.md "${PLUGIN_STAGE}/skills/1password-secrets/"
+
+          tar -C dist/plugin-stage -czf "dist/release/agy-1pass-plugin_${RELEASE_TAG}.tar.gz" agy-1pass
+          (cd dist/plugin-stage && zip -rq "../release/agy-1pass-plugin_${RELEASE_TAG}.zip" agy-1pass)
+
+          (cd dist/release && LC_ALL=C sha256sum \
+            agy-1pass_*.tar.gz \
+            agy-1pass_*.zip \
+            agy-1pass-plugin_*.tar.gz \
+            agy-1pass-plugin_*.zip | sort -k2 > checksums.txt)
+
+          cat dist/release/checksums.txt
+
+      - name: Create GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release create "${RELEASE_TAG}" \
+            dist/release/agy-1pass_*.tar.gz \
+            dist/release/agy-1pass_*.zip \
+            dist/release/agy-1pass-plugin_*.tar.gz \
+            dist/release/agy-1pass-plugin_*.zip \
+            dist/release/checksums.txt \
+            --title "${RELEASE_TAG}" \
+            --generate-notes \
+            --verify-tag

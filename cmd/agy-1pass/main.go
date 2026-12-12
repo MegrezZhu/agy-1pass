@@ -28,8 +28,8 @@ import (
 	"agy-1pass/internal/policy"
 )
 
-// Version is the build version of agy-1pass (can be overridden via -ldflags).
-var Version = "0.1.0"
+// version is the build version of agy-1pass (overridden at release time via -ldflags "-X main.version=...").
+var version = "0.1.0"
 
 const internalVerifySubcommand = "__verify-desktop-account"
 
@@ -132,7 +132,7 @@ func runWithDeps(args []string, stdin io.Reader, stdout, stderr io.Writer, deps 
 		return 0
 
 	case "version", "--version", "-v":
-		fmt.Fprintf(stdout, "agy-1pass %s\n", Version)
+		fmt.Fprintf(stdout, "agy-1pass %s\n", version)
 		return 0
 
 	case "help", "--help", "-h":
@@ -188,7 +188,7 @@ func runMCP(explicitPolicy string, stderr io.Writer) error {
 			return pol.DefaultAccount
 		},
 		IntegrationName:    opclient.DefaultIntegrationName,
-		IntegrationVersion: Version,
+		IntegrationVersion: version,
 	})
 
 	broker, err := mcpserver.New(mcpserver.Config{
@@ -552,7 +552,7 @@ func validateDesktopAccountInSubprocess(ctx context.Context, account string) err
 func runDoctor(explicitPolicy string, stdout io.Writer) error {
 	fmt.Fprintf(stdout, "agy-1pass doctor (read-only)\n")
 	fmt.Fprintf(stdout, "----------------------------\n")
-	fmt.Fprintf(stdout, "Version:      %s\n", Version)
+	fmt.Fprintf(stdout, "Version:      %s\n", version)
 	fmt.Fprintf(stdout, "OS/Arch:      %s/%s\n", runtime.GOOS, runtime.GOARCH)
 	fmt.Fprintf(stdout, "Go runtime:   %s\n", runtime.Version())
 	if exe, err := os.Executable(); err == nil {
@@ -719,7 +719,7 @@ Commands:
 
 Global Flags:
   --policy <path>             Override policy.json path (highest precedence over PLUGIN_DATA and auto-detect)
-`, Version)
+`, version)
 }
 
 func printPolicyUsage(w io.Writer) {

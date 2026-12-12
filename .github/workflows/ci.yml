@@ -1,0 +1,188 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Go (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Intentionally excludes macOS on push/PR CI to conserve private-repo free-tier minutes;
+        # macOS darwin/arm64 + darwin/amd64 are built natively on tagged releases.
+        include:
+          - os: ubuntu-latest
+            cgo_enabled: "1"
+            bin_ext: ""
+          - os: windows-latest
+            cgo_enabled: "0"
+            bin_ext: ".exe"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run go vet
+        shell: bash
+        env:
+          CGO_ENABLED: ${{ matrix.cgo_enabled }}
+        run: go vet ./...
+
+      - name: Run unit tests with race detector (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          CGO_ENABLED: "1"
+        run: go test -race -count=1 ./...
+
+      - name: Run unit tests (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          CGO_ENABLED: "0"
+        run: go test -count=1 ./...
+
+      - name: Build agy-1pass binary
+        shell: bash
+        env:
+          CGO_ENABLED: ${{ matrix.cgo_enabled }}
+          BIN_EXT: ${{ matrix.bin_ext }}
+        run: |
+          set -euo pipefail
+          go build -o "${RUNNER_TEMP}/agy-1pass${BIN_EXT}" ./cmd/agy-1pass
+          "${RUNNER_TEMP}/agy-1pass${BIN_EXT}" version
+
+  validate-plugin:
+    name: Validate Antigravity plugin bundle
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate JSON, UTF-8 without BOM, SVG XML, rules, and skills
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          import pathlib
+          import re
+          import sys
+          import xml.etree.ElementTree as ET
+
+          BOM = b"\xef\xbb\xbf"
+
+          def read_utf8_no_bom(path_str: str) -> str:
+              p = pathlib.Path(path_str)
+              if not p.is_file():
+                  raise SystemExit(f"Missing required file: {path_str}")
+              raw = p.read_bytes()
+              if raw.startswith(BOM):
+                  raise SystemExit(f"UTF-8 BOM detected in {path_str}")
+              try:
+                  return raw.decode("utf-8")
+              except UnicodeDecodeError as exc:
+                  raise SystemExit(f"Invalid UTF-8 in {path_str}: {exc}")
+
+          json_files = [
+              "plugin.json",
+              "mcp_config.json",
+              "hooks.json",
+              "examples/agy-1pass.example.json",
+              "examples/policy.example.json",
+          ]
+          parsed = {}
+          for jf in json_files:
+              text = read_utf8_no_bom(jf)
+              try:
+                  parsed[jf] = json.loads(text)
+              except json.JSONDecodeError as exc:
+                  raise SystemExit(f"Invalid JSON in {jf}: {exc}")
+
+          # Validate plugin.json v1 keys
+          allowed_plugin_keys = {
+              "name", "displayName", "description", "version", "logo",
+              "license", "keywords", "suggestedPrompts", "author",
+              "homepage", "repository",
+          }
+          unknown = set(parsed["plugin.json"].keys()) - allowed_plugin_keys
+          if unknown:
+              raise SystemExit(f"Unknown keys in plugin.json: {sorted(unknown)}")
+          if parsed["plugin.json"].get("name") != "agy-1pass":
+              raise SystemExit("plugin.json name must be 'agy-1pass'")
+
+          # Validate mcp_config.json servers
+          servers = parsed["mcp_config.json"].get("mcpServers", {})
+          for req_srv in ("1password", "broker"):
+              if req_srv not in servers:
+                  raise SystemExit(f"mcp_config.json missing mcpServers.{req_srv}")
+
+          # Validate hooks.json named hook schema with PreToolUse entry invoking agy-1pass hook
+          hooks_doc = parsed["hooks.json"]
+          if not isinstance(hooks_doc, dict) or not hooks_doc:
+              raise SystemExit("hooks.json must be a non-empty JSON object")
+          found_pre_tool_use = False
+          for group_name, group_val in hooks_doc.items():
+              if isinstance(group_val, dict):
+                  pre_list = group_val.get("PreToolUse")
+                  if isinstance(pre_list, list) and pre_list:
+                      for entry in pre_list:
+                          for h in entry.get("hooks", []):
+                              if h.get("type") == "command" and h.get("command") == "agy-1pass hook":
+                                  found_pre_tool_use = True
+          if not found_pre_tool_use:
+              raise SystemExit("hooks.json must define a PreToolUse command hook invoking 'agy-1pass hook'")
+
+          # Validate SVG XML
+          svg_text = read_utf8_no_bom("assets/logo.svg")
+          try:
+              ET.fromstring(svg_text)
+          except ET.ParseError as exc:
+              raise SystemExit(f"Invalid XML in assets/logo.svg: {exc}")
+
+          # Validate rules/AGENTS.md has no YAML frontmatter and is concise (<24 KiB)
+          agents_text = read_utf8_no_bom("rules/AGENTS.md")
+          if agents_text.lstrip().startswith("---"):
+              raise SystemExit("rules/AGENTS.md must not contain YAML frontmatter")
+          if len(agents_text.encode("utf-8")) >= 24 * 1024:
+              raise SystemExit("rules/AGENTS.md exceeds 24 KiB limit")
+
+          # Validate skills/*/SKILL.md frontmatter
+          skill_files = sorted(pathlib.Path("skills").glob("*/SKILL.md"))
+          if not skill_files:
+              raise SystemExit("No skills/*/SKILL.md files found")
+          for sf in skill_files:
+              text = read_utf8_no_bom(str(sf))
+              m = re.match(r"^---\r?\n(.*?)\r?\n---\r?\n", text, flags=re.DOTALL)
+              if not m:
+                  raise SystemExit(f"{sf} missing valid YAML frontmatter")
+              fm = m.group(1)
+              name_match = re.search(r"^name:\s*(\S+)\s*$", fm, flags=re.MULTILINE)
+              desc_match = re.search(r"^description:\s*\S+", fm, flags=re.MULTILINE)
+              if not name_match or not desc_match:
+                  raise SystemExit(f"{sf} frontmatter must define name and description")
+              if name_match.group(1) != sf.parent.name:
+                  raise SystemExit(
+                      f"{sf} frontmatter name {name_match.group(1)!r} != folder {sf.parent.name!r}"
+                  )
+
+          print(f"Validated {len(json_files)} JSON files, assets/logo.svg, rules/AGENTS.md, and {len(skill_files)} skills cleanly.")
+          PY
