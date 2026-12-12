@@ -813,3 +813,55 @@ func TestAuthModeValidationPersistenceAndEffectivePolicy(t *testing.T) {
 		t.Fatalf("expected invalid authMode in policy.json to fail closed")
 	}
 }
+
+func TestNormalizeWorkspacePath_ResolvesExistingAncestorForNonExistentChild(t *testing.T) {
+	base := t.TempDir()
+	realDir := filepath.Join(base, "real-workspace")
+	if err := os.MkdirAll(realDir, 0o700); err != nil {
+		t.Fatalf("mkdir realDir: %v", err)
+	}
+
+	normReal, err := NormalizeWorkspacePath(realDir)
+	if err != nil {
+		t.Fatalf("NormalizeWorkspacePath(realDir): %v", err)
+	}
+
+	// Non-existent nested child must share the exact canonicalized ancestor prefix
+	// (critical on Windows 8.3 short paths like RUNNER~1 and macOS /var -> /private/var).
+	nonExistentChild := filepath.Join(realDir, "not-created-yet", "sub", "leaf")
+	normChild, err := NormalizeWorkspacePath(nonExistentChild)
+	if err != nil {
+		t.Fatalf("NormalizeWorkspacePath(nonExistentChild): %v", err)
+	}
+	wantChild := normReal + "/not-created-yet/sub/leaf"
+	if normChild != wantChild {
+		t.Fatalf("NormalizeWorkspacePath(nonExistentChild) = %q, want %q", normChild, wantChild)
+	}
+	ok, err := IsPathWithinDir(nonExistentChild, realDir)
+	if err != nil || !ok {
+		t.Fatalf("IsPathWithinDir(nonExistentChild, realDir) = (%v, %v), want (true, nil)", ok, err)
+	}
+
+	// Also verify symlinked ancestor resolves through to normReal when symlinks are permitted.
+	linkDir := filepath.Join(base, "link-workspace")
+	if err := os.Symlink(realDir, linkDir); err == nil {
+		linkedNonExistent := filepath.Join(linkDir, "future-dir", "nested")
+		normLinked, err := NormalizeWorkspacePath(linkedNonExistent)
+		if err != nil {
+			t.Fatalf("NormalizeWorkspacePath(linkedNonExistent): %v", err)
+		}
+		wantLinked := normReal + "/future-dir/nested"
+		if normLinked != wantLinked {
+			t.Fatalf("NormalizeWorkspacePath(linkedNonExistent) = %q, want %q", normLinked, wantLinked)
+		}
+		pol := &Policy{
+			Workspaces: map[string]WorkspacePolicy{
+				normReal: {AllowedVaults: []string{"Dev"}},
+			},
+		}
+		eff, matched := pol.EffectivePolicy(linkedNonExistent)
+		if matched != normReal || !eff.IsVaultAllowed("v1", "Dev") {
+			t.Fatalf("expected symlinked non-existent child to match %q, got matched=%q vaults=%v", normReal, matched, eff.AllowedVaults)
+		}
+	}
+}

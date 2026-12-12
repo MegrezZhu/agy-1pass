@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -504,29 +505,60 @@ func TestMergeEnvCaseInsensitiveDeduplication(t *testing.T) {
 }
 
 func TestRunCaseInsensitiveEnvDedupEndToEnd(t *testing.T) {
-	t.Setenv("agy_test_dedup_var", "initial-lowercase-val")
-	res, err := Run(context.Background(), RunRequest{
-		Command: helperCommand(t, "check-dedup"),
-		Env: map[string]string{
-			"GO_WANT_HELPER_PROCESS": "1",
-			"AGY_TEST_DEDUP_VAR":     "override-val-xyz",
-		},
-		TimeoutSeconds: 15,
+	t.Run("case-variant parent env respects OS case semantics", func(t *testing.T) {
+		t.Setenv("agy_test_dedup_var", "initial-lowercase-val")
+		res, err := Run(context.Background(), RunRequest{
+			Command: helperCommand(t, "check-dedup"),
+			Env: map[string]string{
+				"GO_WANT_HELPER_PROCESS": "1",
+				"AGY_TEST_DEDUP_VAR":     "override-val-xyz",
+			},
+			TimeoutSeconds: 15,
+		})
+		if err != nil {
+			t.Fatalf("Run(check-dedup) failed: %v", err)
+		}
+		if res.ExitCode != 0 {
+			t.Fatalf("check-dedup exit=%d stderr=%q", res.ExitCode, res.Stderr)
+		}
+		// Value itself is scrubbed in stdout because it was passed in req.Env.
+		// On Windows env keys are case-insensitive (count=1 deduplicated);
+		// on POSIX env keys are case-sensitive (count=2 preserves distinct casings).
+		wantCount := "count=2"
+		if runtime.GOOS == "windows" {
+			wantCount = "count=1"
+		}
+		if !strings.Contains(res.Stdout, wantCount) {
+			t.Fatalf("expected %s on %s, got stdout=%q", wantCount, runtime.GOOS, res.Stdout)
+		}
+		if strings.Contains(res.Stdout, "override-val-xyz") {
+			t.Fatalf("expected injected env value to be scrubbed from stdout, got %q", res.Stdout)
+		}
 	})
-	if err != nil {
-		t.Fatalf("Run(check-dedup) failed: %v", err)
-	}
-	if res.ExitCode != 0 {
-		t.Fatalf("check-dedup exit=%d stderr=%q", res.ExitCode, res.Stderr)
-	}
-	// Value itself is scrubbed in stdout because it was passed in req.Env,
-	// while count=1 proves no duplicate case-variant key was passed on Windows.
-	if !strings.Contains(res.Stdout, "count=1") {
-		t.Fatalf("expected deduplicated env key count=1, got stdout=%q", res.Stdout)
-	}
-	if strings.Contains(res.Stdout, "override-val-xyz") {
-		t.Fatalf("expected injected env value to be scrubbed from stdout, got %q", res.Stdout)
-	}
+
+	t.Run("exact-case parent env is deduplicated on all platforms", func(t *testing.T) {
+		t.Setenv("AGY_TEST_DEDUP_VAR", "initial-uppercase-val")
+		res, err := Run(context.Background(), RunRequest{
+			Command: helperCommand(t, "check-dedup"),
+			Env: map[string]string{
+				"GO_WANT_HELPER_PROCESS": "1",
+				"AGY_TEST_DEDUP_VAR":     "override-exact-xyz",
+			},
+			TimeoutSeconds: 15,
+		})
+		if err != nil {
+			t.Fatalf("Run(check-dedup exact) failed: %v", err)
+		}
+		if res.ExitCode != 0 {
+			t.Fatalf("check-dedup exact exit=%d stderr=%q", res.ExitCode, res.Stderr)
+		}
+		if !strings.Contains(res.Stdout, "count=1") {
+			t.Fatalf("expected deduplicated exact-case env key count=1, got stdout=%q", res.Stdout)
+		}
+		if strings.Contains(res.Stdout, "override-exact-xyz") {
+			t.Fatalf("expected injected env value to be scrubbed from stdout, got %q", res.Stdout)
+		}
+	})
 }
 
 func TestMergeEnvStripsBrokerAuthVars(t *testing.T) {

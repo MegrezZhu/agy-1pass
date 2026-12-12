@@ -521,16 +521,42 @@ func NormalizeWorkspacePath(dir string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("resolve workspace path %q: %w", dir, err)
 	}
-	cleaned := filepath.Clean(abs)
-	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil && strings.TrimSpace(resolved) != "" {
-		cleaned = filepath.Clean(resolved)
-	}
+	cleaned := evalSymlinksBestEffort(filepath.Clean(abs))
 	slashed := filepath.ToSlash(cleaned)
 	// Canonicalize Windows drive letter to uppercase for consistent storage.
 	if len(slashed) >= 2 && slashed[1] == ':' && slashed[0] >= 'a' && slashed[0] <= 'z' {
 		slashed = strings.ToUpper(slashed[:1]) + slashed[1:]
 	}
 	return trimTrailingSlashPreserveRoot(slashed), nil
+}
+
+// evalSymlinksBestEffort resolves symlinks (and Windows 8.3 short paths such as
+// RUNNER~1 -> runneradmin) on cleaned. If cleaned does not exist yet on disk, it
+// walks up to the deepest existing ancestor, resolves symlinks on that ancestor,
+// and rejoins the remaining non-existent path segments.
+func evalSymlinksBestEffort(cleaned string) string {
+	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil && strings.TrimSpace(resolved) != "" {
+		return filepath.Clean(resolved)
+	}
+
+	cur := cleaned
+	var missingTail []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return cleaned
+		}
+		missingTail = append(missingTail, filepath.Base(cur))
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil && strings.TrimSpace(resolved) != "" {
+			parts := make([]string, 0, 1+len(missingTail))
+			parts = append(parts, resolved)
+			for i := len(missingTail) - 1; i >= 0; i-- {
+				parts = append(parts, missingTail[i])
+			}
+			return filepath.Clean(filepath.Join(parts...))
+		}
+	}
 }
 
 // IsPathWithinDir reports whether targetDir is equal to or a strict subdirectory of rootDir
