@@ -27,7 +27,7 @@ import (
 
 const (
 	ServerName    = "agy-1pass-broker"
-	ServerVersion = "0.1.0"
+	ServerVersion = "0.2.0"
 
 	defaultSearchLimit = 25
 	maxSearchLimit     = 50

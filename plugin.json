@@ -2,7 +2,7 @@
   "name": "agy-1pass",
   "displayName": "1Password for Antigravity",
   "description": "Secretless 1Password plugin for Antigravity: Environments MCP, local API/env credential broker, headless Git SSH signing, and leak guardrails.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "logo": "assets/logo.svg",
   "license": "Apache-2.0",
   "keywords": [
