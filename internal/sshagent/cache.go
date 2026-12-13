@@ -22,7 +22,176 @@ const (
 	CacheFileName = "ssh-pubkey-cache.json"
 	// CacheVersion is the on-disk schema version of ssh-pubkey-cache.json.
 	CacheVersion = 1
+	// EnvSSHCacheTTL optionally overrides DefaultCacheTTL with a Go duration string
+	// (e.g., "12h", "30m", or "0" to disable soft TTL expiration).
+	EnvSSHCacheTTL = "AGY_1PASS_SSH_CACHE_TTL"
+	// DefaultCacheTTL is the default soft TTL after which git-ssh / -Y sign
+	// proactively refreshes ssh-pubkey-cache.json.
+	DefaultCacheTTL = 24 * time.Hour
 )
+
+// CacheSummary describes the non-secret status and age of ssh-pubkey-cache.json
+// filtered to the caller's effective policy.
+type CacheSummary struct {
+	Exists    bool
+	UpdatedAt time.Time
+	Age       time.Duration
+	Stale     bool
+	Entries   []CacheEntry
+}
+
+// EffectiveCacheTTL returns the active soft TTL for ssh-pubkey-cache.json.
+// Reads AGY_1PASS_SSH_CACHE_TTL ("0" disables TTL; invalid or negative values
+// fall back to DefaultCacheTTL).
+func EffectiveCacheTTL() time.Duration {
+	return effectiveCacheTTLWith(os.Getenv)
+}
+
+func effectiveCacheTTLWith(getenv func(string) string) time.Duration {
+	if getenv == nil {
+		return DefaultCacheTTL
+	}
+	raw := strings.TrimSpace(getenv(EnvSSHCacheTTL))
+	if raw == "" {
+		return DefaultCacheTTL
+	}
+	if raw == "0" {
+		return 0
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d < 0 {
+		return DefaultCacheTTL
+	}
+	return d
+}
+
+// CacheInfo inspects ssh-pubkey-cache.json adjacent to policyPath and returns
+// strictly non-secret cache metadata filtered to effPolicy.IsVaultAllowed.
+func CacheInfo(policyPath string, effPolicy *policy.Policy) (*CacheSummary, error) {
+	cachePath := CachePath(policyPath)
+	c, err := LoadCache(cachePath, effPolicy)
+	if err != nil {
+		if errors.Is(err, ErrCacheNotFound) {
+			return &CacheSummary{
+				Exists:  false,
+				Stale:   false,
+				Entries: []CacheEntry{},
+			}, nil
+		}
+		return nil, err
+	}
+	return summarizeCache(c, time.Now().UTC(), EffectiveCacheTTL()), nil
+}
+
+func summarizeCache(c *Cache, now time.Time, ttl time.Duration) *CacheSummary {
+	var age time.Duration
+	stale := false
+	if !c.UpdatedAt.IsZero() {
+		age = now.Sub(c.UpdatedAt)
+		if age < 0 {
+			age = 0
+		}
+		if ttl > 0 && age > ttl {
+			stale = true
+		}
+	}
+	entries := c.Entries
+	if entries == nil {
+		entries = []CacheEntry{}
+	}
+	return &CacheSummary{
+		Exists:    true,
+		UpdatedAt: c.UpdatedAt,
+		Age:       age,
+		Stale:     stale,
+		Entries:   entries,
+	}
+}
+
+// FormatAge formats a cache age duration as a concise human-readable string.
+func FormatAge(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	switch {
+	case d < 5*time.Second:
+		return "just now"
+	case d < time.Minute:
+		return fmt.Sprintf("%ds ago", int(d.Seconds()))
+	case d < time.Hour:
+		return fmt.Sprintf("%dm ago", int(d.Minutes()))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%dh ago", int(d.Hours()))
+	default:
+		return fmt.Sprintf("%dd ago", int(d.Hours()/24))
+	}
+}
+
+// MatchesKeyFilter reports whether entry matches an sshHostKeys selector
+// (case-insensitive ItemTitle, exact ItemID, or exact SHA256 Fingerprint).
+func MatchesKeyFilter(e CacheEntry, selector string) bool {
+	sel := strings.TrimSpace(selector)
+	if sel == "" {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(e.ItemTitle), sel) {
+		return true
+	}
+	if strings.TrimSpace(e.ItemID) == sel {
+		return true
+	}
+	fp := strings.TrimSpace(e.Fingerprint)
+	if fp != "" && fp == sel {
+		return true
+	}
+	if strings.HasPrefix(fp, "SHA256:") {
+		bareFP := strings.TrimPrefix(fp, "SHA256:")
+		bareSel := strings.TrimPrefix(sel, "SHA256:")
+		if len(bareSel) >= 32 && bareFP == bareSel {
+			return true
+		}
+	}
+	return false
+}
+
+// FilterEntriesByKeySelector returns entries matching selector (or all entries if selector is empty).
+func FilterEntriesByKeySelector(entries []CacheEntry, selector string) []CacheEntry {
+	sel := strings.TrimSpace(selector)
+	if sel == "" {
+		return append([]CacheEntry(nil), entries...)
+	}
+	out := make([]CacheEntry, 0, len(entries))
+	for _, e := range entries {
+		if MatchesKeyFilter(e, sel) {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// FingerprintSet returns the set of SHA256 fingerprints across entries.
+func FingerprintSet(entries []CacheEntry) map[string]struct{} {
+	set := make(map[string]struct{}, len(entries))
+	for _, e := range entries {
+		if fp := strings.TrimSpace(e.Fingerprint); fp != "" {
+			set[fp] = struct{}{}
+		}
+	}
+	return set
+}
+
+// FingerprintSetsEqual reports whether two fingerprint sets contain the exact same keys.
+func FingerprintSetsEqual(a, b map[string]struct{}) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k := range a {
+		if _, ok := b[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
 
 var (
 	// ErrCacheNotFound is returned when ssh-pubkey-cache.json does not yet exist.

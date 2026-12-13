@@ -1471,6 +1471,15 @@ func TestBroker_SetupStatusApp_ToolMetaResourceAndReadOnlyOutput(t *testing.T) {
 	if !out.ManifestFound || out.ManifestSecretCount != 1 || !out.SSHCacheExists || out.SSHCachedKeyCount != 1 {
 		t.Fatalf("unexpected SetupStatusOutput manifest/ssh fields: %+v", out)
 	}
+	if out.SSHCacheUpdatedAt == "" || out.SSHCacheAge == "" || out.SSHCacheStale {
+		t.Fatalf("expected fresh SSH cache age metadata, got updatedAt=%q age=%q stale=%v", out.SSHCacheUpdatedAt, out.SSHCacheAge, out.SSHCacheStale)
+	}
+	if len(out.SSHCachedKeys) != 1 || out.SSHCachedKeys[0] != "Signing Key (WSVault)" {
+		t.Fatalf("unexpected ssh_cached_keys: %+v", out.SSHCachedKeys)
+	}
+	if !strings.Contains(textFallback, "Signing Key (WSVault)") {
+		t.Fatalf("expected SSH key title in text fallback:\n%s", textFallback)
+	}
 	// Verify ManifestFound is false in a directory without agy-1pass.json.
 	emptyRes, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
 		Name:      "setup_status",

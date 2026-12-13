@@ -1,20 +1,22 @@
 # Git SSH Push & Commit Signing (`agy-1pass`)
 
-`agy-1pass` lets you push to Git remotes over SSH and create SSH-signed commits using `SSH Key` items stored in 1Password — working seamlessly both at your desk (`desktop` mode) and over unattended remote/headless sessions (`service-account` mode) with **zero private keys written to disk**.
+`agy-1pass` lets you push to Git remotes over SSH and create SSH-signed commits using `SSH Key` items stored in 1Password — working seamlessly on Windows, macOS, Linux, and WSL both at your desk (`desktop` mode) and over unattended remote/headless sessions (`service-account` mode) with **zero private keys written to disk**.
 
 ## How It Works
 
-1. **Non-secret public-key cache (`ssh-pubkey-cache.json`)**:
+1. **Self-healing non-secret public-key cache (`ssh-pubkey-cache.json`)**:
    - Stored alongside `policy.json` (`0600`, UTF-8 without BOM, ignored by `.gitignore`) — never inside a Git repository.
    - `agy-1pass ssh refresh` queries allowlisted vaults (respecting `--workspace`), fetches `SSH Key` items in one batch call per vault, and records **only public metadata**: `publicKey`, SHA-256 `fingerprint`, `vaultId`, `vaultTitle`, `itemId`, `itemTitle`, `opRef`, and `updatedAt`.
    - Uses the locale-independent `private_key` field ID (`op://<vaultId>/<itemId>/private_key?ssh-format=openssh`) so non-English 1Password locales work reliably.
+   - **Soft 24h TTL (`AGY_1PASS_SSH_CACHE_TTL`)**: Warm caches (`< 24h`) make **0** 1Password discovery calls on happy-path `git-ssh` (override with a Go duration such as `12h`, or `"0"` to disable soft TTL). Cache age, stale status, and cached key titles are visible in both `agy-1pass ssh list` and the read-only `setup_status` MCP tool/card.
+   - **Pre-flight `-Y sign` cache-miss refresh**: Before launching `ssh-keygen`, `agy-1pass -Y sign -f <pubkey>` checks whether the signing key is present in a warm cache; on miss or staleness, it auto-refreshes once so newly added or renamed signing keys succeed on the very first commit.
+   - **Sad-path `git-ssh` auto-refresh & single retry**: If `ssh` exits with code `255` and `stderr` reports `Permission denied (publickey)` or `Too many authentication failures` (and the cache was not already refreshed during this run), `agy-1pass git-ssh` refreshes the cache once from 1Password and retries `ssh` **at most once** — and *only* if the refreshed key fingerprint set actually changed.
 2. **Ephemeral per-invocation lazy SSH agent (no persistent daemon)**:
    - Each `git push` (`agy-1pass git-ssh`) or signed `git commit` (`agy-1pass -Y sign` / `agy-1pass git-sign -Y sign`) starts a short-lived, strictly read-only SSH agent (`Add`, `Remove`, `RemoveAll`, `Lock`, `Unlock`, `Extension` all return read-only errors) and tears it down immediately when Git exits:
      - **Windows**: Named Pipe (`\\.\pipe\agy-1pass-ssh-<rand>`) protected with an SDDL DACL granting access **only to the current user's SID**.
      - **macOS / Linux**: Temporary directory (`0700`) containing `agent.sock` (`0600`), removed cleanly on exit.
-   - **Zero API calls on `List` & `-Y verify`**: `List` serves cached public keys filtered by the effective policy (auto-refreshing once only if the cache is missing/empty); non-signing `-Y verify`, `-Y find-principals`, and `-Y check-novalidate` forward straight to native `ssh-keygen` without starting an agent or contacting 1Password.
-   - **1 lazy API call on `Sign` / `SignWithFlags`**: Resolves **only the single requested private key** from 1Password, verifies the derived public key matches the requested public key byte-for-byte (failing closed if rotated/swapped), signs in memory (Ed25519, RSA SHA-256, RSA SHA-512), and immediately wipes PEM bytes from memory.
-   - **Stale-cache self-healing**: If a cached `opRef` fails to resolve (e.g., an item changed or an older cache entry went stale), the agent automatically refreshes the cache once and retries if the resolved `opRef` changed.
+   - **Zero API calls on `List` & `-Y verify`**: `List` serves cached public keys filtered by the effective policy (and any `sshHostKeys` filter); non-signing `-Y verify`, `-Y find-principals`, and `-Y check-novalidate` forward straight to native `ssh-keygen` without starting an agent or contacting 1Password.
+   - **1 lazy API call on `Sign` / `SignWithFlags`**: Resolves **only the single requested private key** from 1Password, verifies the derived public key matches the requested public key byte-for-byte (failing closed if rotated/swapped), signs in memory (Ed25519, RSA SHA-256, RSA SHA-512), and immediately wipes PEM bytes from memory. If a cached `opRef` fails to resolve, the agent auto-refreshes once and retries if `opRef` changed.
    - **Child env isolation**: `OP_SERVICE_ACCOUNT_TOKEN` is stripped from child `ssh` and `ssh-keygen` environments.
 
 ## Seamless `authMode` Switching
@@ -23,8 +25,8 @@ You only need to configure Git once — `agy-1pass` inspects your active authent
 
 | Effective Auth Backend | `agy-1pass git-ssh` Behavior | `agy-1pass -Y ...` / `git-sign` Behavior |
 | :--- | :--- | :--- |
-| **`desktop`** | Forwards directly to native `ssh` without overriding `IdentityAgent` (preserving 1Password Desktop's SSH Agent + Windows Hello / Touch ID). | Delegates directly to `op-ssh-sign` (`OP_SSH_SIGN_PATH` → `PATH` → standard 1Password install path). |
-| **`service-account`** | Starts the ephemeral lazy SSH agent, passes `-o IdentityAgent=<pipe-or-sock>` and `SSH_AUTH_SOCK`, and tears down on exit. | Starts the ephemeral lazy SSH agent for `-Y sign`; forwards `-Y verify` / `-Y find-principals` / `-Y check-novalidate` straight to native `ssh-keygen` (0 API calls). |
+| **`desktop`** | Forwards directly to native `ssh` without overriding `IdentityAgent` (preserving 1Password Desktop's SSH Agent + Windows Hello / Touch ID). | Delegates directly to `op-ssh-sign` (or prefers `op-ssh-sign-wsl.exe` when WSL POSIX paths are detected on Windows). |
+| **`service-account`** | Starts the ephemeral lazy SSH agent (honoring `sshHostKeys` if configured), passes `-o IdentityAgent=<pipe-or-sock>` and `SSH_AUTH_SOCK`, auto-refreshes/retries once on key-set change, and tears down on exit. | Pre-refreshes cache if `-f <pubkey>` is missing/stale, starts the ephemeral lazy SSH agent for `-Y sign`; forwards `-Y verify` / `-Y find-principals` / `-Y check-novalidate` straight to native `ssh-keygen` (0 API calls). |
 
 Switch modes anytime without touching `.git/config` or deleting your stored Service Account token:
 
@@ -86,9 +88,40 @@ agy-1pass policy set-auth-mode service-account   # strictly headless Service Acc
    git push
    ```
 
-## Multi-Key Setup (`~/.ssh/config`)
+## Using from WSL (Windows Subsystem for Linux)
 
-When multiple SSH keys exist across your allowlisted vaults, save each key's **public** key to `~/.ssh/<name>.pub` and select it per host in `~/.ssh/config`:
+On Windows + WSL, **reusing the Windows `agy-1pass.exe` binary directly from WSL** is recommended over installing a separate Linux binary inside WSL:
+
+- **Single shared state**: Reuses your existing Windows Credential Manager keyring (`service-account.enc`), single `policy.json`, single `ssh-pubkey-cache.json`, and seamless `desktop` mode fallback (preferring `op-ssh-sign-wsl.exe` automatically when WSL POSIX paths are detected).
+- **Automatic POSIX path translation**: When WSL Git invokes `/mnt/c/.../agy-1pass.exe -Y ...`, `agy-1pass.exe` detects POSIX paths (`/tmp/...`, `/home/...`, `/mnt/<drive>/...`) on `-f`, `-s`, and payload arguments, translates them cleanly for Windows `ssh-keygen.exe`, and ensures the generated `.sig` signature is readable back in WSL.
+
+Configure Git inside WSL:
+
+```bash
+git config core.sshCommand "/mnt/c/Users/<you>/go/bin/agy-1pass.exe git-ssh"
+git config gpg.format ssh
+git config gpg.ssh.program "/mnt/c/Users/<you>/go/bin/agy-1pass.exe"
+git config user.signingkey "key::ssh-ed25519 AAAA..."
+git config commit.gpgsign true
+```
+
+## Multi-Key & Host-to-Key Scoping (`sshHostKeys` & `~/.ssh/config`)
+
+When multiple SSH keys exist across allowlisted vaults, you can pin a specific key per SSH host directly in your out-of-workspace `policy.json` using **`sshHostKeys`** — preventing `agy-1pass git-ssh` from offering unrelated keys (and avoiding `Too many authentication failures`):
+
+```bash
+# Map github.com to a specific 1Password SSH key (by ItemTitle, ItemID, or SHA-256 fingerprint)
+agy-1pass policy --workspace /path/to/repo set-ssh-host github.com "GitHub"
+
+# Strict single-level wildcard domains are also supported (never * or *.com)
+agy-1pass policy set-ssh-host "*.corp.example.com" "Work SSH Key"
+
+# Remove a host-to-key mapping
+agy-1pass policy --workspace /path/to/repo unset-ssh-host github.com
+```
+
+- Exact host matches take precedence over strict single-level `*.domain` matches, and a workspace `sshHostKeys` entry overrides a global entry for the same host.
+- You can also (or alternatively) save each key's **public** key to `~/.ssh/<name>.pub` and select it per host in `~/.ssh/config`:
 
 ```sshconfig
 Host github.com
@@ -102,6 +135,7 @@ OpenSSH matches the `.pub` file against the key advertised by `agy-1pass`'s ephe
 ## Troubleshooting
 
 - **`Permission denied (publickey)` on `git push` even though commit signing works**: GitHub treats **Authentication Keys** and **Signing Keys** separately. Confirm the public key is added as an **Authentication Key** in GitHub Settings, and check your remote uses SSH (`git@github.com:owner/repo.git`) rather than HTTPS.
+- **`Too many authentication failures`**: Pin the host to a single key via `agy-1pass policy [--workspace <dir>] set-ssh-host <host> <key-title-id-or-fingerprint>` or `~/.ssh/config` `IdentitiesOnly yes`.
 - **Unverified badge on GitHub**: Confirm the public key is also added as a **Signing Key** on GitHub and your Git `user.email` matches an email verified on your GitHub account.
 - **Local `git log --show-signature` says `gpg.ssh.allowedSignersFile needs to be configured`**: Create a local allowed-signers file containing `<your-email> <ssh-public-key>` (e.g., `~/.ssh/allowed_signers`) and point Git at it:
   ```bash
@@ -110,4 +144,4 @@ OpenSSH matches the `.pub` file against the key advertised by `agy-1pass`'s ephe
 - **Host key verification failed (`known_hosts`)**: Verify the remote host's SSH fingerprint out of band and add it to `~/.ssh/known_hosts` (never disable `StrictHostKeyChecking`).
 - **`no 1Password vaults are allowlisted in policy.json`**: Allowlist the vault containing your SSH key via `agy-1pass policy --workspace <dir> allow-vault "<vault>"` (or omit `--workspace` for global), then run `agy-1pass ssh refresh`.
 - **Passphrase-protected SSH keys in Service Account mode**: Headless Service Account mode cannot prompt interactively for a key passphrase; use an unencrypted 1Password SSH Key item (1Password already encrypts it at rest in your vault) or switch to `desktop` mode.
-- **Rotated or newly added SSH keys**: Run `agy-1pass ssh refresh` (or let `Sign` auto-refresh on cache miss).
+- **Rotated or newly added SSH keys**: `agy-1pass git-ssh` and `-Y sign` self-heal automatically on cache miss/auth failure; run `agy-1pass ssh refresh` anytime for an immediate manual refresh.

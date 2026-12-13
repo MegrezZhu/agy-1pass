@@ -499,3 +499,165 @@ func TestAgent_StaleOpRefSelfHealsViaSingleAutoRefresh(t *testing.T) {
 		t.Fatalf("expected 1 auto-refresh and 2 ResolveSecret attempts (stale fail + fixed success), got disc=%d res=%d", disc, res)
 	}
 }
+
+func TestCacheInfo_SoftTTLAndFormatAge(t *testing.T) {
+	dir := t.TempDir()
+	policyPath := filepath.Join(dir, "policy.json")
+	pol := &policy.Policy{AllowedVaults: []string{"Dev"}}
+
+	// Missing cache returns Exists=false, Stale=false, no error.
+	info, err := CacheInfo(policyPath, pol)
+	if err != nil || info.Exists || info.Stale || len(info.Entries) != 0 {
+		t.Fatalf("missing CacheInfo = (%+v, %v)", info, err)
+	}
+
+	// EffectiveCacheTTL parsing: default, custom, "0" disables, invalid falls back.
+	if got := effectiveCacheTTLWith(func(string) string { return "" }); got != DefaultCacheTTL {
+		t.Fatalf("default TTL = %v, want %v", got, DefaultCacheTTL)
+	}
+	if got := effectiveCacheTTLWith(func(string) string { return "15m" }); got != 15*time.Minute {
+		t.Fatalf("15m TTL = %v", got)
+	}
+	if got := effectiveCacheTTLWith(func(string) string { return "0" }); got != 0 {
+		t.Fatalf("0 TTL = %v, want 0", got)
+	}
+	if got := effectiveCacheTTLWith(func(string) string { return "not-a-duration" }); got != DefaultCacheTTL {
+		t.Fatalf("invalid TTL = %v, want default", got)
+	}
+
+	// Save stale cache (30h old) and verify CacheInfo reports Stale=true unless TTL=0.
+	kp := generateTestEd25519Key(t)
+	oldTime := time.Now().UTC().Add(-30 * time.Hour)
+	if err := SaveCache(CachePath(policyPath), &Cache{
+		Version:   CacheVersion,
+		UpdatedAt: oldTime,
+		Entries: []CacheEntry{{
+			PublicKey:  kp.pubLine,
+			VaultID:    "v-dev",
+			VaultTitle: "Dev",
+			ItemID:     "i-1",
+			ItemTitle:  "Git Key",
+			OpRef:      "op://v-dev/i-1/private_key?ssh-format=openssh",
+			UpdatedAt:  oldTime,
+		}},
+	}); err != nil {
+		t.Fatalf("SaveCache: %v", err)
+	}
+
+	t.Setenv(EnvSSHCacheTTL, "")
+	staleInfo, err := CacheInfo(policyPath, pol)
+	if err != nil || !staleInfo.Exists || !staleInfo.Stale || len(staleInfo.Entries) != 1 {
+		t.Fatalf("expected stale CacheInfo, got (%+v, %v)", staleInfo, err)
+	}
+
+	t.Setenv(EnvSSHCacheTTL, "0")
+	disabledInfo, err := CacheInfo(policyPath, pol)
+	if err != nil || !disabledInfo.Exists || disabledInfo.Stale {
+		t.Fatalf("expected Stale=false when TTL=0, got (%+v, %v)", disabledInfo, err)
+	}
+
+	if FormatAge(2*time.Second) != "just now" || FormatAge(12*time.Minute) != "12m ago" || FormatAge(3*time.Hour) != "3h ago" || FormatAge(50*time.Hour) != "2d ago" {
+		t.Fatalf("unexpected FormatAge outputs")
+	}
+}
+
+func TestAgent_EnsurePublicKeyAndKeyFilterScoping(t *testing.T) {
+	dir := t.TempDir()
+	cachePath := filepath.Join(dir, CacheFileName)
+	k1 := generateTestEd25519Key(t)
+	k2 := generateTestEd25519Key(t)
+
+	ref1 := "op://v-dev/i-gh/private_key?ssh-format=openssh"
+	ref2 := "op://v-dev/i-work/private_key?ssh-format=openssh"
+	pol := &policy.Policy{AllowedVaults: []string{"Dev"}}
+
+	// Seed cache with ONLY k1 initially.
+	if err := SaveCache(cachePath, &Cache{
+		Version:   CacheVersion,
+		UpdatedAt: time.Now().UTC(),
+		Entries: []CacheEntry{{
+			PublicKey:  k1.pubLine,
+			VaultID:    "v-dev",
+			VaultTitle: "Dev",
+			ItemID:     "i-gh",
+			ItemTitle:  "GitHub Key",
+			OpRef:      ref1,
+		}},
+	}); err != nil {
+		t.Fatalf("SaveCache: %v", err)
+	}
+
+	client := &fakeOpClient{
+		vaults: []opclient.VaultMetadata{{ID: "v-dev", Title: "Dev"}},
+		discovered: map[string][]opclient.SSHKeyItem{
+			"v-dev": {
+				{VaultID: "v-dev", VaultTitle: "Dev", ItemID: "i-gh", ItemTitle: "GitHub Key", PublicKey: k1.pubLine, OpRef: ref1},
+				{VaultID: "v-dev", VaultTitle: "Dev", ItemID: "i-work", ItemTitle: "Work GitLab Key", PublicKey: k2.pubLine, OpRef: ref2},
+			},
+		},
+		resolvedSecrets: map[string]string{
+			ref1: k1.privPEM,
+			ref2: k2.privPEM,
+		},
+	}
+
+	// 1. EnsurePublicKey on warm k1 makes 0 discovery calls.
+	ag, err := NewAgent(context.Background(), AgentConfig{CachePath: cachePath, Client: client, Policy: pol})
+	if err != nil {
+		t.Fatalf("NewAgent: %v", err)
+	}
+	if err := ag.EnsurePublicKey(context.Background(), k1.pub); err != nil {
+		t.Fatalf("EnsurePublicKey(k1): %v", err)
+	}
+	if _, disc, _ := client.counts(); disc != 0 {
+		t.Fatalf("warm EnsurePublicKey(k1) must make 0 discovery calls, got %d", disc)
+	}
+
+	// 2. EnsurePublicKey on missing k2 triggers exactly 1 pre-flight refresh so List() immediately sees k2!
+	if err := ag.EnsurePublicKey(context.Background(), k2.pub); err != nil {
+		t.Fatalf("EnsurePublicKey(k2): %v", err)
+	}
+	if _, disc, _ := client.counts(); disc != 1 {
+		t.Fatalf("miss EnsurePublicKey(k2) should make 1 discovery call, got %d", disc)
+	}
+	keys, err := ag.List()
+	if err != nil || len(keys) != 2 {
+		t.Fatalf("expected 2 keys after EnsurePublicKey(k2), got %d err=%v", len(keys), err)
+	}
+
+	// 3. KeyFilter offers STRICTLY the 1 matching key (by title, ID, or fingerprint) and refuses unrelated key.
+	for _, selector := range []string{"work gitlab key", "i-work", k2.fp} {
+		filteredAg, err := NewAgent(context.Background(), AgentConfig{
+			CachePath: cachePath,
+			Client:    client,
+			Policy:    pol,
+			KeyFilter: selector,
+		})
+		if err != nil {
+			t.Fatalf("NewAgent(selector=%q): %v", selector, err)
+		}
+		fKeys, err := filteredAg.List()
+		if err != nil || len(fKeys) != 1 || !bytes.Equal(fKeys[0].Blob, k2.pub.Marshal()) {
+			t.Fatalf("selector %q: expected strictly k2, got %d keys err=%v", selector, len(fKeys), err)
+		}
+		// Refuses signing with k1 even though k1 is in allowlisted vault.
+		if _, err := filteredAg.Sign(k1.pub, []byte("payload")); err == nil {
+			t.Fatalf("selector %q must refuse unrelated key k1", selector)
+		}
+	}
+
+	// 4. Unmatched selector returns clear error naming selector and available key titles.
+	badAg, err := NewAgent(context.Background(), AgentConfig{
+		CachePath: cachePath,
+		Client:    client,
+		Policy:    pol,
+		KeyFilter: "Nonexistent Key",
+	})
+	if err != nil {
+		t.Fatalf("NewAgent(bad selector): %v", err)
+	}
+	_, listErr := badAg.List()
+	if listErr == nil || !strings.Contains(listErr.Error(), "Nonexistent Key") || !strings.Contains(listErr.Error(), "GitHub Key") {
+		t.Fatalf("expected clear error naming selector and available titles, got %v", listErr)
+	}
+}

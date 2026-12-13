@@ -865,3 +865,106 @@ func TestNormalizeWorkspacePath_ResolvesExistingAncestorForNonExistentChild(t *t
 		}
 	}
 }
+
+func TestSSHHostKeys_ValidationResolutionWorkspaceOverrideAndPersistence(t *testing.T) {
+	// 1. Host pattern validation
+	validCases := map[string]string{
+		"github.com":         "github.com",
+		"GitHub.COM:22":      "github.com",
+		"gitlab.corp.local.": "gitlab.corp.local",
+		"*.corp.example.com": "*.corp.example.com",
+	}
+	for raw, want := range validCases {
+		got, err := NormalizeSSHHostPattern(raw)
+		if err != nil || got != want {
+			t.Fatalf("NormalizeSSHHostPattern(%q) = (%q, %v), want (%q, nil)", raw, got, err, want)
+		}
+	}
+	for _, invalid := range []string{"", "*", "*.com", "https://github.com", "git@github.com", "a.*.example.com", "bad host"} {
+		if _, err := NormalizeSSHHostPattern(invalid); err == nil {
+			t.Fatalf("expected NormalizeSSHHostPattern(%q) to fail", invalid)
+		}
+	}
+
+	// 2. Save & Load round-trip + fail-closed on bad host / empty selector.
+	tmpDir := t.TempDir()
+	wsDir := filepath.Join(tmpDir, "work-repo")
+	if err := os.MkdirAll(wsDir, 0o700); err != nil {
+		t.Fatalf("mkdir wsDir: %v", err)
+	}
+	normWS, err := NormalizeWorkspacePath(wsDir)
+	if err != nil {
+		t.Fatalf("NormalizeWorkspacePath: %v", err)
+	}
+
+	pPath := filepath.Join(tmpDir, "policy.json")
+	pol := &Policy{
+		AllowedVaults: []string{"Dev"},
+		SSHHostKeys: map[string]string{
+			"GitHub.com":         "Personal GitHub Key",
+			"*.corp.example.com": "Corp Wildcard Key",
+			"git.corp.example.com": "Corp Exact Key",
+		},
+		Workspaces: map[string]WorkspacePolicy{
+			normWS: {
+				SSHHostKeys: map[string]string{
+					"github.com": "Work GitHub Key",
+				},
+			},
+		},
+	}
+	if err := SavePolicy(pPath, pol); err != nil {
+		t.Fatalf("SavePolicy: %v", err)
+	}
+	loaded, err := LoadPolicy(pPath)
+	if err != nil {
+		t.Fatalf("LoadPolicy: %v", err)
+	}
+
+	// Global resolution: exact > wildcard, single-level wildcard only.
+	if sel, ok := loaded.ResolveSSHHostKey("github.com"); !ok || sel != "Personal GitHub Key" {
+		t.Fatalf("global github.com = (%q, %v)", sel, ok)
+	}
+	if sel, ok := loaded.ResolveSSHHostKey("git.corp.example.com:2222"); !ok || sel != "Corp Exact Key" {
+		t.Fatalf("exact match must beat wildcard, got (%q, %v)", sel, ok)
+	}
+	if sel, ok := loaded.ResolveSSHHostKey("ssh.corp.example.com"); !ok || sel != "Corp Wildcard Key" {
+		t.Fatalf("wildcard match failed, got (%q, %v)", sel, ok)
+	}
+	if _, ok := loaded.ResolveSSHHostKey("deep.sub.corp.example.com"); ok {
+		t.Fatalf("wildcard must not match multi-level subdomain")
+	}
+
+	// Workspace EffectivePolicy overrides github.com while keeping global *.corp.example.com,
+	// without mutating base policy.
+	effWS, matched := loaded.EffectivePolicy(wsDir)
+	if matched != normWS {
+		t.Fatalf("matched = %q, want %q", matched, normWS)
+	}
+	if sel, ok := effWS.ResolveSSHHostKey("github.com"); !ok || sel != "Work GitHub Key" {
+		t.Fatalf("workspace override for github.com failed: (%q, %v)", sel, ok)
+	}
+	if sel, ok := effWS.ResolveSSHHostKey("ssh.corp.example.com"); !ok || sel != "Corp Wildcard Key" {
+		t.Fatalf("global wildcard should inherit into workspace: (%q, %v)", sel, ok)
+	}
+	effWS.SSHHostKeys["github.com"] = "MUTATED"
+	if sel, _ := loaded.ResolveSSHHostKey("github.com"); sel != "Personal GitHub Key" {
+		t.Fatalf("mutating effective policy mutated base policy: %q", sel)
+	}
+
+	// Fail-closed on invalid sshHostKeys in policy.json.
+	badHostPath := filepath.Join(tmpDir, "bad-ssh-host.json")
+	if err := os.WriteFile(badHostPath, []byte(`{"allowedVaults":[],"sshHostKeys":{"*":"AnyKey"}}`), 0o600); err != nil {
+		t.Fatalf("write bad-ssh-host: %v", err)
+	}
+	if _, err := LoadPolicy(badHostPath); err == nil {
+		t.Fatalf("expected wildcard '*' in sshHostKeys to fail closed")
+	}
+	emptySelPath := filepath.Join(tmpDir, "empty-ssh-sel.json")
+	if err := os.WriteFile(emptySelPath, []byte(`{"allowedVaults":[],"sshHostKeys":{"github.com":"   "}}`), 0o600); err != nil {
+		t.Fatalf("write empty-ssh-sel: %v", err)
+	}
+	if _, err := LoadPolicy(emptySelPath); err == nil {
+		t.Fatalf("expected empty selector in sshHostKeys to fail closed")
+	}
+}

@@ -508,10 +508,17 @@
       "Project Manifest",
       data.manifest_found ? ((data.manifest_secret_count || 0) + " secret binding(s)") : "Not found"
     ));
-    metricsGrid.appendChild(makeMetric(
-      "Git SSH Cache",
-      data.ssh_cache_exists ? ((data.ssh_cached_key_count || 0) + " allowlisted key(s)") : "Not refreshed"
-    ));
+    var sshMetric = "Not refreshed";
+    if (data.ssh_cache_exists) {
+      var cnt = data.ssh_cached_key_count || 0;
+      sshMetric = cnt + " allowlisted key(s)";
+      if (data.ssh_cache_age) {
+        sshMetric += data.ssh_cache_stale
+          ? " (stale, " + data.ssh_cache_age + ")"
+          : " (" + data.ssh_cache_age + ")";
+      }
+    }
+    metricsGrid.appendChild(makeMetric("Git SSH Cache", sshMetric));
 
     clearEl(checksList);
     for (var j = 0; j < checks.length; j++) {

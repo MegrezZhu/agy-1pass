@@ -1,0 +1,269 @@
+//go:build windows
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"agy-1pass/internal/opclient"
+	"agy-1pass/internal/policy"
+	"agy-1pass/internal/sshagent"
+	"agy-1pass/internal/tokenstore"
+)
+
+func TestTranslateWSLPath_PureGoAndDistroAndFallback(t *testing.T) {
+	ctx := context.Background()
+	wslCalls := 0
+	fakeWslPath := func(_ context.Context, p string) (string, error) {
+		wslCalls++
+		return `\\wsl.localhost\Ubuntu\` + filepath.FromSlash(strings.TrimPrefix(p, "/")), nil
+	}
+
+	// 1. /mnt/<drive>/... translates in pure Go with 0 subprocess calls.
+	got, err := translateWSLPath(ctx, "/mnt/c/Users/alice/repo/key.pub", func(string) string { return "" }, fakeWslPath)
+	if err != nil || got != `C:\Users\alice\repo\key.pub` || wslCalls != 0 {
+		t.Fatalf("/mnt/c translation = (%q, %v) calls=%d", got, err, wslCalls)
+	}
+	gotRoot, err := translateWSLPath(ctx, "/mnt/e", func(string) string { return "" }, fakeWslPath)
+	if err != nil || gotRoot != `E:\` || wslCalls != 0 {
+		t.Fatalf("/mnt/e translation = (%q, %v) calls=%d", gotRoot, err, wslCalls)
+	}
+
+	// 2. WSL_DISTRO_NAME translates /tmp/... and /home/... without spawning wsl.exe.
+	gotDistro, err := translateWSLPath(ctx, "/tmp/.git_signing_key_tmp123", func(k string) string {
+		if k == "WSL_DISTRO_NAME" {
+			return "Ubuntu-24.04"
+		}
+		return ""
+	}, fakeWslPath)
+	if err != nil || gotDistro != `\\wsl.localhost\Ubuntu-24.04\tmp\.git_signing_key_tmp123` || wslCalls != 0 {
+		t.Fatalf("WSL_DISTRO_NAME translation = (%q, %v) calls=%d", gotDistro, err, wslCalls)
+	}
+
+	// 3. Without WSL_DISTRO_NAME, falls back to runWslPath (wsl.exe -e wslpath -w).
+	gotFallback, err := translateWSLPath(ctx, "/home/alice/.ssh/allowed_signers", func(string) string { return "" }, fakeWslPath)
+	if err != nil || gotFallback != `\\wsl.localhost\Ubuntu\home\alice\.ssh\allowed_signers` || wslCalls != 1 {
+		t.Fatalf("fallback translation = (%q, %v) calls=%d", gotFallback, err, wslCalls)
+	}
+
+	// 4. Native Windows paths and UNC paths are left completely untouched.
+	for _, native := range []string{`C:\Users\alice\key.pub`, `\\wsl.localhost\Ubuntu\tmp\foo`, `//./pipe/test`, `relative/file.txt`} {
+		out, err := translateWSLPath(ctx, native, func(string) string { return "" }, fakeWslPath)
+		if err != nil || out != native {
+			t.Fatalf("native path %q modified to (%q, %v)", native, out, err)
+		}
+	}
+}
+
+func TestPrepareGitSignArgsForHost_SignVerifyAndDesktopOPSSHSignWSL(t *testing.T) {
+	ctx := context.Background()
+	deps := cliDeps{
+		getenv: func(string) string { return "" },
+		runWslPath: func(_ context.Context, p string) (string, error) {
+			return `\\wsl.localhost\Ubuntu\` + filepath.FromSlash(strings.TrimPrefix(p, "/")), nil
+		},
+	}
+
+	// -Y sign translates -f and trailing positional payload, leaving -n untouched.
+	signPrep, err := prepareGitSignArgsForHost(ctx, []string{
+		"-Y", "sign", "-n", "git", "-f", "/mnt/c/work/key.pub", "/mnt/c/work/payload.txt",
+	}, true, deps)
+	if err != nil {
+		t.Fatalf("prepareGitSignArgsForHost sign: %v", err)
+	}
+	defer signPrep.Cleanup()
+	if !signPrep.hasWSLPaths {
+		t.Fatalf("expected hasWSLPaths=true")
+	}
+	wantSign := []string{"-Y", "sign", "-n", "git", "-f", `C:\work\key.pub`, `C:\work\payload.txt`}
+	if strings.Join(signPrep.args, "\x00") != strings.Join(wantSign, "\x00") {
+		t.Fatalf("translated sign args = %v, want %v", signPrep.args, wantSign)
+	}
+
+	// -Y verify translates -f and -s without modifying -I or -n.
+	verifyPrep, err := prepareGitSignArgsForHost(ctx, []string{
+		"-Y", "verify", "-f", "/mnt/d/keys/allowed_signers", "-I", "alice@example.com", "-n", "git", "-s", "/mnt/d/keys/msg.sig",
+	}, false, deps)
+	if err != nil {
+		t.Fatalf("prepareGitSignArgsForHost verify: %v", err)
+	}
+	defer verifyPrep.Cleanup()
+	wantVerify := []string{"-Y", "verify", "-f", `D:\keys\allowed_signers`, "-I", "alice@example.com", "-n", "git", "-s", `D:\keys\msg.sig`}
+	if strings.Join(verifyPrep.args, "\x00") != strings.Join(wantVerify, "\x00") {
+		t.Fatalf("translated verify args = %v, want %v", verifyPrep.args, wantVerify)
+	}
+
+	// Desktop mode with WSL POSIX paths prefers op-ssh-sign-wsl.exe (with original POSIX args),
+	// and falls back to op-ssh-sign.exe with translated args when op-ssh-sign-wsl.exe is missing.
+	tmpDir := t.TempDir()
+	policyPath := filepath.Join(tmpDir, "policy.json")
+	if err := policy.SavePolicy(policyPath, &policy.Policy{
+		AuthMode:       policy.AuthModeDesktop,
+		DefaultAccount: "Alice",
+	}); err != nil {
+		t.Fatalf("SavePolicy: %v", err)
+	}
+
+	var gotBin string
+	var gotArgs []string
+	t.Setenv(policy.EnvPluginData, tmpDir)
+	desktopDeps := cliDeps{
+		keyring:          newMemKeyring(),
+		getenv:           func(string) string { return "" },
+		findOPSSHSignWSL: func() (string, error) { return `C:\1Password\op-ssh-sign-wsl.exe`, nil },
+		findOPSSHSign:    func() (string, error) { return `C:\1Password\op-ssh-sign.exe`, nil },
+		execSubprocess: func(_ context.Context, bin string, args []string, _ []string, _ io.Reader, _, _ io.Writer) int {
+			gotBin = bin
+			gotArgs = append([]string(nil), args...)
+			return 0
+		},
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := runWithDeps([]string{"-Y", "sign", "-n", "git", "-f", "/tmp/k.pub", "/tmp/buf"}, strings.NewReader(""), &stdout, &stderr, desktopDeps)
+	if code != 0 || gotBin != `C:\1Password\op-ssh-sign-wsl.exe` || gotArgs[5] != "/tmp/k.pub" || gotArgs[6] != "/tmp/buf" {
+		t.Fatalf("desktop WSL preference failed: code=%d bin=%q args=%v stderr=%q", code, gotBin, gotArgs, stderr.String())
+	}
+
+	// Fallback when op-ssh-sign-wsl.exe is absent -> op-ssh-sign.exe receives translated paths.
+	desktopDeps.findOPSSHSignWSL = func() (string, error) { return "", errors.New("not found") }
+	gotBin = ""
+	gotArgs = nil
+	code = runWithDeps([]string{"-Y", "sign", "-n", "git", "-f", "/mnt/c/tmp/k.pub", "/mnt/c/tmp/buf"}, strings.NewReader(""), &stdout, &stderr, desktopDeps)
+	if code != 0 || gotBin != `C:\1Password\op-ssh-sign.exe` || gotArgs[5] != `C:\tmp\k.pub` || gotArgs[6] != `C:\tmp\buf` {
+		t.Fatalf("desktop fallback translation failed: code=%d bin=%q args=%v stderr=%q", code, gotBin, gotArgs, stderr.String())
+	}
+}
+
+// TestWSL_LiveWindowsSignAndVerifyEndToEnd exercises real WSL (`/tmp/...` inside Linux) +
+// Windows `agy-1pass -Y sign` + real Windows `C:\Windows\System32\OpenSSH\ssh-keygen.exe` +
+// ephemeral Windows named-pipe agent + `.sig` copy-back readable in WSL + both Windows and
+// WSL `ssh-keygen -Y verify`.
+func TestWSL_LiveWindowsSignAndVerifyEndToEnd(t *testing.T) {
+	wslBin, err := exec.LookPath("wsl.exe")
+	if err != nil {
+		t.Skip("wsl.exe not installed on this Windows host")
+	}
+	// Check whether a default WSL Linux distro is configured and runnable.
+	probeOut, probeErr := exec.Command(wslBin, "-e", "mktemp", "-d").CombinedOutput()
+	if probeErr != nil {
+		t.Skipf("no runnable WSL Linux distro available (%v: %s)", probeErr, strings.TrimSpace(string(probeOut)))
+	}
+	wslTmpDir := strings.TrimSpace(string(probeOut))
+	if !strings.HasPrefix(wslTmpDir, "/") {
+		t.Fatalf("unexpected WSL mktemp output: %q", wslTmpDir)
+	}
+	t.Cleanup(func() {
+		_ = exec.Command(wslBin, "-e", "rm", "-rf", wslTmpDir).Run()
+	})
+
+	// Set up isolated policy + fake keyring + ephemeral Ed25519 key in t.TempDir().
+	winTmp := t.TempDir()
+	policyPath := filepath.Join(winTmp, "policy.json")
+	kr := newMemKeyring()
+	if err := tokenstore.New(policyPath, kr).Set("ops_wsl_test_token_1234567890"); err != nil {
+		t.Fatalf("store.Set: %v", err)
+	}
+	if err := policy.SavePolicy(policyPath, &policy.Policy{
+		AuthMode:      policy.AuthModeServiceAccount,
+		AllowedVaults: []string{"Dev"},
+	}); err != nil {
+		t.Fatalf("SavePolicy: %v", err)
+	}
+
+	pubLine, _, privPEM := makeCLITestEd25519(t)
+	const opRef = "op://v-dev/i-wsl/private_key?ssh-format=openssh"
+	if err := sshagent.SaveCache(sshagent.CachePath(policyPath), &sshagent.Cache{
+		Version:   sshagent.CacheVersion,
+		UpdatedAt: time.Now().UTC(),
+		Entries: []sshagent.CacheEntry{{
+			PublicKey:  pubLine,
+			VaultID:    "v-dev",
+			VaultTitle: "Dev",
+			ItemID:     "i-wsl",
+			ItemTitle:  "WSL Live Test Key",
+			OpRef:      opRef,
+		}},
+	}); err != nil {
+		t.Fatalf("SaveCache: %v", err)
+	}
+
+	mockClient := &cliMockOpClient{
+		resolvedSecrets: map[string]string{opRef: privPEM},
+	}
+
+	// Write public key, commit payload, and allowed_signers INSIDE WSL /tmp/...!
+	wslPub := wslTmpDir + "/.git_signing_key_tmp1"
+	wslPayload := wslTmpDir + "/.git_signing_buffer_tmp1"
+	wslAllowed := wslTmpDir + "/allowed_signers"
+	payloadBody := "tree deadbeef\nauthor WSL Test <wsl@example.com>\n\nSigned from WSL via Windows agy-1pass.exe\n"
+
+	writeWSLFile := func(posixPath, content string) {
+		t.Helper()
+		cmd := exec.Command(wslBin, "-e", "sh", "-c", `cat > "$1"`, "_", posixPath)
+		cmd.Stdin = strings.NewReader(content)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("write WSL file %q failed: %v (%s)", posixPath, err, string(out))
+		}
+	}
+	writeWSLFile(wslPub, pubLine+"\n")
+	writeWSLFile(wslPayload, payloadBody)
+	writeWSLFile(wslAllowed, "wsl@example.com "+pubLine+"\n")
+
+	t.Setenv(policy.EnvPluginData, winTmp)
+	deps := cliDeps{
+		keyring: kr,
+		newOpClient: func(_ string, _ tokenstore.Keyring) opclient.Client {
+			return mockClient
+		},
+		getenv: func(string) string { return "" },
+	}
+
+	// 1. Run `agy-1pass -Y sign` with POSIX WSL /tmp/... paths!
+	var stdout, stderr bytes.Buffer
+	code := runWithDeps(
+		[]string{"-Y", "sign", "-n", "git", "-f", wslPub, wslPayload},
+		strings.NewReader(""), &stdout, &stderr, deps,
+	)
+	if code != 0 {
+		t.Fatalf("WSL -Y sign failed (code %d): stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	if mockClient.resolveCalls != 1 {
+		t.Fatalf("expected exactly 1 ResolveSecret call, got %d", mockClient.resolveCalls)
+	}
+
+	// 2. Verify <wslPayload>.sig exists and is readable INSIDE WSL!
+	sigCheckOut, sigCheckErr := exec.Command(wslBin, "-e", "cat", wslPayload+".sig").CombinedOutput()
+	if sigCheckErr != nil || !strings.Contains(string(sigCheckOut), "-----BEGIN SSH SIGNATURE-----") {
+		t.Fatalf("expected readable SSH signature at %s.sig inside WSL: err=%v out=%q", wslPayload, sigCheckErr, string(sigCheckOut))
+	}
+
+	// 3. Verify via Windows `agy-1pass -Y verify` with POSIX WSL /tmp/... paths (0 extra API calls!).
+	stdout.Reset()
+	stderr.Reset()
+	code = runWithDeps(
+		[]string{"-Y", "verify", "-f", wslAllowed, "-I", "wsl@example.com", "-n", "git", "-s", wslPayload + ".sig"},
+		strings.NewReader(payloadBody), &stdout, &stderr, deps,
+	)
+	if code != 0 {
+		t.Fatalf("WSL -Y verify via agy-1pass failed (code %d): stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	if mockClient.resolveCalls != 1 {
+		t.Fatalf("expected 0 extra ResolveSecret calls on -Y verify, got total %d", mockClient.resolveCalls)
+	}
+
+	// 4. Also verify natively inside WSL Linux using WSL's own `ssh-keygen -Y verify`!
+	wslVerifyCmd := exec.Command(wslBin, "-e", "ssh-keygen", "-Y", "verify", "-f", wslAllowed, "-I", "wsl@example.com", "-n", "git", "-s", wslPayload+".sig")
+	wslVerifyCmd.Stdin = strings.NewReader(payloadBody)
+	if out, err := wslVerifyCmd.CombinedOutput(); err != nil {
+		t.Fatalf("native WSL ssh-keygen -Y verify failed: %v\noutput:\n%s", err, string(out))
+	}
+}

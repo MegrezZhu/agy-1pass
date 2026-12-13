@@ -57,6 +57,7 @@ type WorkspacePolicy struct {
 	AllowedVaults       []string            `json:"allowedVaults,omitempty"`
 	AllowedEnvironments []string            `json:"allowedEnvironments,omitempty"`
 	AllowedHosts        map[string][]string `json:"allowedHosts,omitempty"`
+	SSHHostKeys         map[string]string   `json:"sshHostKeys,omitempty"`
 }
 
 // Policy defines the local, user-controlled allowlists that authorize vault,
@@ -67,6 +68,7 @@ type Policy struct {
 	AllowedVaults       []string                   `json:"allowedVaults"`
 	AllowedEnvironments []string                   `json:"allowedEnvironments"`
 	AllowedHosts        map[string][]string        `json:"allowedHosts"`
+	SSHHostKeys         map[string]string          `json:"sshHostKeys,omitempty"`
 	Workspaces          map[string]WorkspacePolicy `json:"workspaces,omitempty"`
 }
 
@@ -273,9 +275,24 @@ func LoadPolicy(path string) (*Policy, error) {
 		}
 		p.AuthMode = normMode
 	}
-	for k := range p.Workspaces {
+	if len(p.SSHHostKeys) > 0 {
+		normSSH, err := validateAndNormalizeSSHHostKeys(p.SSHHostKeys)
+		if err != nil {
+			return nil, fmt.Errorf("parse policy file %q: sshHostKeys: %w", path, err)
+		}
+		p.SSHHostKeys = normSSH
+	}
+	for k, ws := range p.Workspaces {
 		if strings.TrimSpace(k) == "" {
 			return nil, fmt.Errorf("parse policy file %q: workspaces contains an empty path key", path)
+		}
+		if len(ws.SSHHostKeys) > 0 {
+			normSSH, err := validateAndNormalizeSSHHostKeys(ws.SSHHostKeys)
+			if err != nil {
+				return nil, fmt.Errorf("parse policy file %q: workspaces[%q].sshHostKeys: %w", path, k, err)
+			}
+			ws.SSHHostKeys = normSSH
+			p.Workspaces[k] = ws
 		}
 	}
 	normalizePolicy(&p)
@@ -298,6 +315,21 @@ func SavePolicy(path string, p *Policy) error {
 			return err
 		}
 	}
+	normGlobalSSH, err := validateAndNormalizeSSHHostKeys(p.SSHHostKeys)
+	if err != nil {
+		return fmt.Errorf("sshHostKeys: %w", err)
+	}
+	clonedWS := cloneWorkspacesMap(p.Workspaces)
+	for k, ws := range clonedWS {
+		if len(ws.SSHHostKeys) > 0 {
+			normWSSSH, err := validateAndNormalizeSSHHostKeys(ws.SSHHostKeys)
+			if err != nil {
+				return fmt.Errorf("workspaces[%q].sshHostKeys: %w", k, err)
+			}
+			ws.SSHHostKeys = normWSSSH
+			clonedWS[k] = ws
+		}
+	}
 
 	out := Policy{
 		AuthMode:            normAuthMode,
@@ -305,7 +337,8 @@ func SavePolicy(path string, p *Policy) error {
 		AllowedVaults:       cloneSliceNonNil(p.AllowedVaults),
 		AllowedEnvironments: cloneSliceNonNil(p.AllowedEnvironments),
 		AllowedHosts:        cloneHostMapNonNil(p.AllowedHosts),
-		Workspaces:          cloneWorkspacesMap(p.Workspaces),
+		SSHHostKeys:         normGlobalSSH,
+		Workspaces:          clonedWS,
 	}
 
 	data, err := json.MarshalIndent(out, "", "  ")
@@ -509,6 +542,92 @@ func (p *Policy) ResolveBinding(manifest *ProjectManifest, aliasOrRef string) (r
 	return parsed.Raw, aliasOrRef, nil
 }
 
+// NormalizeSSHHostPattern validates and normalizes an SSH host pattern for Policy.SSHHostKeys.
+// Accepts exact lowercase hostnames / IP literals or strict single-level subdomain wildcards
+// ("*.example.com"). Rejects blanket "*", TLD wildcards ("*.com"), URLs, and whitespace/control chars.
+func NormalizeSSHHostPattern(raw string) (string, error) {
+	pat := strings.TrimSpace(strings.ToLower(raw))
+	if pat == "" {
+		return "", errors.New("SSH hostname must not be empty")
+	}
+	for _, r := range pat {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			return "", fmt.Errorf("SSH hostname %q contains whitespace or control characters", raw)
+		}
+	}
+	if strings.Contains(pat, "://") || strings.ContainsAny(pat, "/\\@?") {
+		return "", fmt.Errorf("SSH hostname %q must be a bare host or single-level wildcard (e.g. github.com or *.corp.example.com)", raw)
+	}
+	if pat == "*" {
+		return "", errors.New("blanket wildcard \"*\" SSH hostnames are forbidden")
+	}
+
+	if !strings.ContainsRune(pat, '*') {
+		norm, ok := normalizeHost(pat)
+		if !ok {
+			return "", fmt.Errorf("invalid SSH hostname %q", raw)
+		}
+		return norm, nil
+	}
+
+	pat = strings.TrimSuffix(pat, ".")
+	if strings.ContainsRune(pat, ':') || !strings.HasPrefix(pat, "*.") {
+		return "", fmt.Errorf("invalid wildcard SSH host pattern %q: only strict single-level subdomain patterns like *.example.com are allowed", raw)
+	}
+	base := pat[2:]
+	if base == "" || strings.ContainsRune(base, '*') || strings.HasPrefix(base, ".") || strings.HasSuffix(base, ".") || strings.Contains(base, "..") || !strings.ContainsRune(base, '.') {
+		return "", fmt.Errorf("invalid wildcard SSH host pattern %q: base domain must have at least two DNS labels (e.g. *.example.com)", raw)
+	}
+	return pat, nil
+}
+
+// ResolveSSHHostKey looks up the configured SSH key selector (item title, item ID,
+// or SHA256 fingerprint) for target host in p.SSHHostKeys.
+// Exact hostname matches take precedence over strict single-level wildcard matches.
+func (p *Policy) ResolveSSHHostKey(host string) (selector string, ok bool) {
+	if p == nil || len(p.SSHHostKeys) == 0 {
+		return "", false
+	}
+	normHost, valid := normalizeHost(host)
+	if !valid {
+		return "", false
+	}
+
+	keys := make([]string, 0, len(p.SSHHostKeys))
+	for k := range p.SSHHostKeys {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	// Pass 1: exact host match.
+	for _, rawPat := range keys {
+		pat, err := NormalizeSSHHostPattern(rawPat)
+		if err != nil || strings.ContainsRune(pat, '*') {
+			continue
+		}
+		if pat == normHost {
+			if sel := strings.TrimSpace(p.SSHHostKeys[rawPat]); sel != "" {
+				return sel, true
+			}
+		}
+	}
+
+	// Pass 2: strict single-level wildcard match (*.example.com).
+	for _, rawPat := range keys {
+		pat, err := NormalizeSSHHostPattern(rawPat)
+		if err != nil || !strings.ContainsRune(pat, '*') {
+			continue
+		}
+		if matchHostPattern(pat, normHost) {
+			if sel := strings.TrimSpace(p.SSHHostKeys[rawPat]); sel != "" {
+				return sel, true
+			}
+		}
+	}
+
+	return "", false
+}
+
 // NormalizeWorkspacePath canonicalizes a workspace directory path for storage and matching:
 // filepath.Abs -> filepath.Clean -> best-effort filepath.EvalSymlinks -> forward slashes ->
 // strip trailing slash (while preserving "/" and Windows drive root "C:/").
@@ -586,6 +705,7 @@ func (p *Policy) EffectivePolicy(projectDir string) (effective *Policy, matchedW
 		AllowedVaults:       cloneSliceNonNil(p.AllowedVaults),
 		AllowedEnvironments: cloneSliceNonNil(p.AllowedEnvironments),
 		AllowedHosts:        cloneHostMapNonNil(p.AllowedHosts),
+		SSHHostKeys:         cloneStringMap(p.SSHHostKeys),
 	}
 
 	trimmedDir := strings.TrimSpace(projectDir)
@@ -637,6 +757,34 @@ func (p *Policy) EffectivePolicy(projectDir string) (effective *Policy, matchedW
 	for hostKey, hosts := range ws.AllowedHosts {
 		for _, h := range hosts {
 			eff.AllowedHosts[hostKey] = appendUniqueFoldString(eff.AllowedHosts[hostKey], h)
+		}
+	}
+	if len(ws.SSHHostKeys) > 0 {
+		if eff.SSHHostKeys == nil {
+			eff.SSHHostKeys = make(map[string]string, len(ws.SSHHostKeys))
+		}
+		// Workspace rule overrides global rule for the same normalized SSH host pattern.
+		wsKeys := make([]string, 0, len(ws.SSHHostKeys))
+		for k := range ws.SSHHostKeys {
+			wsKeys = append(wsKeys, k)
+		}
+		sort.Strings(wsKeys)
+		for _, rawHost := range wsKeys {
+			sel := strings.TrimSpace(ws.SSHHostKeys[rawHost])
+			if sel == "" {
+				continue
+			}
+			normHostPat, err := NormalizeSSHHostPattern(rawHost)
+			if err != nil {
+				continue
+			}
+			// Remove any pre-existing casing variant of the same host pattern before setting.
+			for existingKey := range eff.SSHHostKeys {
+				if exNorm, exErr := NormalizeSSHHostPattern(existingKey); exErr == nil && exNorm == normHostPat && existingKey != normHostPat {
+					delete(eff.SSHHostKeys, existingKey)
+				}
+			}
+			eff.SSHHostKeys[normHostPat] = sel
 		}
 	}
 
@@ -759,13 +907,53 @@ func cloneWorkspacesMap(in map[string]WorkspacePolicy) map[string]WorkspacePolic
 		if len(ws.AllowedEnvironments) > 0 {
 			envs = cloneSliceNonNil(ws.AllowedEnvironments)
 		}
+		var sshHosts map[string]string
+		if len(ws.SSHHostKeys) > 0 {
+			sshHosts = cloneStringMap(ws.SSHHostKeys)
+		}
 		out[k] = WorkspacePolicy{
 			AllowedVaults:       vaults,
 			AllowedEnvironments: envs,
 			AllowedHosts:        hosts,
+			SSHHostKeys:         sshHosts,
 		}
 	}
 	return out
+}
+
+func cloneStringMap(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func validateAndNormalizeSSHHostKeys(in map[string]string) (map[string]string, error) {
+	if len(in) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]string, len(in))
+	keys := make([]string, 0, len(in))
+	for k := range in {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, rawHost := range keys {
+		normPat, err := NormalizeSSHHostPattern(rawHost)
+		if err != nil {
+			return nil, err
+		}
+		sel := strings.TrimSpace(in[rawHost])
+		if sel == "" {
+			return nil, fmt.Errorf("SSH key selector for host %q must not be empty", rawHost)
+		}
+		out[normPat] = sel
+	}
+	return out, nil
 }
 
 func newEmptyPolicy() *Policy {

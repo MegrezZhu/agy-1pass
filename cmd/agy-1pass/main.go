@@ -51,6 +51,8 @@ type cliDeps struct {
 	findSSHBin        func() (string, error)
 	findKeygenBin     func() (string, error)
 	findOPSSHSign     func() (string, error)
+	findOPSSHSignWSL  func() (string, error)
+	runWslPath        func(ctx context.Context, posixPath string) (string, error)
 	readSecret        func(stdin io.Reader, stderr io.Writer, prompt string) ([]byte, error)
 	lookPath          func(file string) (string, error)
 	findDesktopIPC    func() (string, []string)
@@ -506,6 +508,87 @@ func runPolicy(args []string, explicitPolicy, workspaceDir string, stdin io.Read
 		fmt.Fprintf(stdout, "Allowlisted host %q for %q in %s\n", hostPat, key, policyPath)
 		return nil
 
+	case "set-ssh-host":
+		if len(args) != 3 || strings.TrimSpace(args[1]) == "" || strings.TrimSpace(args[2]) == "" {
+			return errors.New("usage: agy-1pass policy [--workspace <dir>] set-ssh-host <host> <key-title-id-or-fingerprint>")
+		}
+		hostPat, err := policy.NormalizeSSHHostPattern(args[1])
+		if err != nil {
+			return err
+		}
+		selector := strings.TrimSpace(args[2])
+		pol, err := policy.LoadPolicy(policyPath)
+		if err != nil {
+			return err
+		}
+		if workspaceDir != "" {
+			wsKey, err := pol.EnsureWorkspace(workspaceDir)
+			if err != nil {
+				return err
+			}
+			ws := pol.Workspaces[wsKey]
+			if ws.SSHHostKeys == nil {
+				ws.SSHHostKeys = make(map[string]string)
+			}
+			ws.SSHHostKeys[hostPat] = selector
+			pol.Workspaces[wsKey] = ws
+			if err := policy.SavePolicy(policyPath, pol); err != nil {
+				return err
+			}
+			fmt.Fprintf(stdout, "Mapped SSH host %q -> key %q for workspace %q in %s\n", hostPat, selector, wsKey, policyPath)
+			return nil
+		}
+		if pol.SSHHostKeys == nil {
+			pol.SSHHostKeys = make(map[string]string)
+		}
+		pol.SSHHostKeys[hostPat] = selector
+		if err := policy.SavePolicy(policyPath, pol); err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "Mapped SSH host %q -> key %q in %s\n", hostPat, selector, policyPath)
+		return nil
+
+	case "unset-ssh-host":
+		if len(args) != 2 || strings.TrimSpace(args[1]) == "" {
+			return errors.New("usage: agy-1pass policy [--workspace <dir>] unset-ssh-host <host>")
+		}
+		hostPat, err := policy.NormalizeSSHHostPattern(args[1])
+		if err != nil {
+			return err
+		}
+		pol, err := policy.LoadPolicy(policyPath)
+		if err != nil {
+			return err
+		}
+		if workspaceDir != "" {
+			wsKey, err := pol.EnsureWorkspace(workspaceDir)
+			if err != nil {
+				return err
+			}
+			ws := pol.Workspaces[wsKey]
+			if _, ok := ws.SSHHostKeys[hostPat]; !ok {
+				fmt.Fprintf(stdout, "No SSH host key mapping found for %q in workspace %q (%s)\n", hostPat, wsKey, policyPath)
+				return nil
+			}
+			delete(ws.SSHHostKeys, hostPat)
+			pol.Workspaces[wsKey] = ws
+			if err := policy.SavePolicy(policyPath, pol); err != nil {
+				return err
+			}
+			fmt.Fprintf(stdout, "Removed SSH host key mapping for %q in workspace %q (%s)\n", hostPat, wsKey, policyPath)
+			return nil
+		}
+		if _, ok := pol.SSHHostKeys[hostPat]; !ok {
+			fmt.Fprintf(stdout, "No SSH host key mapping found for %q in %s\n", hostPat, policyPath)
+			return nil
+		}
+		delete(pol.SSHHostKeys, hostPat)
+		if err := policy.SavePolicy(policyPath, pol); err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "Removed SSH host key mapping for %q in %s\n", hostPat, policyPath)
+		return nil
+
 	case "help", "--help", "-h":
 		printPolicyUsage(stdout)
 		return nil
@@ -932,6 +1015,17 @@ func runDoctor(explicitPolicy, workspaceDir string, stdout io.Writer, deps cliDe
 				fmt.Fprintf(stdout, "  - %s -> %s\n", k, strings.Join(pol.AllowedHosts[k], ", "))
 			}
 		}
+		fmt.Fprintf(stdout, "SSH host keys: %d rule(s)\n", len(pol.SSHHostKeys))
+		if len(pol.SSHHostKeys) > 0 {
+			sshHosts := make([]string, 0, len(pol.SSHHostKeys))
+			for h := range pol.SSHHostKeys {
+				sshHosts = append(sshHosts, h)
+			}
+			sort.Strings(sshHosts)
+			for _, h := range sshHosts {
+				fmt.Fprintf(stdout, "  - %s -> %s\n", h, pol.SSHHostKeys[h])
+			}
+		}
 		fmt.Fprintf(stdout, "Workspaces:   %d configured\n", len(pol.Workspaces))
 		if len(pol.Workspaces) > 0 {
 			wsKeys := make([]string, 0, len(pol.Workspaces))
@@ -941,7 +1035,7 @@ func runDoctor(explicitPolicy, workspaceDir string, stdout io.Writer, deps cliDe
 			sort.Strings(wsKeys)
 			for _, k := range wsKeys {
 				ws := pol.Workspaces[k]
-				fmt.Fprintf(stdout, "  - %s (vaults=%d, envs=%d, hosts=%d)\n", k, len(ws.AllowedVaults), len(ws.AllowedEnvironments), len(ws.AllowedHosts))
+				fmt.Fprintf(stdout, "  - %s (vaults=%d, envs=%d, hosts=%d, sshHostKeys=%d)\n", k, len(ws.AllowedVaults), len(ws.AllowedEnvironments), len(ws.AllowedHosts), len(ws.SSHHostKeys))
 			}
 		}
 
@@ -959,6 +1053,7 @@ func runDoctor(explicitPolicy, workspaceDir string, stdout io.Writer, deps cliDe
 			fmt.Fprintf(stdout, "Eff vaults (%d): %s\n", len(eff.AllowedVaults), formatList(eff.AllowedVaults))
 			fmt.Fprintf(stdout, "Eff envs (%d):   %s\n", len(eff.AllowedEnvironments), formatList(eff.AllowedEnvironments))
 			fmt.Fprintf(stdout, "Eff hosts:    %d binding(s)\n", len(eff.AllowedHosts))
+			fmt.Fprintf(stdout, "Eff SSH keys: %d rule(s)\n", len(eff.SSHHostKeys))
 		}
 	}
 
@@ -1095,5 +1190,7 @@ func printPolicyUsage(w io.Writer) {
   agy-1pass policy [--policy <path>] [--workspace <dir>] allow-vault <vault-id-or-name>
   agy-1pass policy [--policy <path>] [--workspace <dir>] allow-env <env-id-or-name>
   agy-1pass policy [--policy <path>] [--workspace <dir>] allow-host <alias-or-ref> <hostname>
+  agy-1pass policy [--policy <path>] [--workspace <dir>] set-ssh-host <host> <key-title-id-or-fingerprint>
+  agy-1pass policy [--policy <path>] [--workspace <dir>] unset-ssh-host <host>
 `)
 }

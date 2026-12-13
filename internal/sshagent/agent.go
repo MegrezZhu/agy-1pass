@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
@@ -23,14 +24,16 @@ var ErrReadOnly = errors.New("agy-1pass ssh-agent is read-only")
 
 // AgentConfig configures a lazy, read-only in-memory SSH agent backed by 1Password.
 type AgentConfig struct {
-	CachePath string
-	Client    opclient.Client
-	Policy    *policy.Policy
+	CachePath        string
+	Client           opclient.Client
+	Policy           *policy.Policy
+	KeyFilter        string // Optional sshHostKeys selector (ItemTitle, ItemID, or Fingerprint).
+	AlreadyRefreshed bool   // True if caller already refreshed the cache in this invocation.
 }
 
 // Agent implements golang.org/x/crypto/ssh/agent.ExtendedAgent as a strictly
 // read-only, lazy-signing SSH agent:
-//   - List() serves cached public keys filtered by Policy with 0 private-key fetches.
+//   - List() serves cached public keys filtered by Policy (and optional KeyFilter) with 0 private-key fetches.
 //   - Sign() / SignWithFlags() resolves ONLY the 1 requested private key on demand,
 //     verifies the derived public key matches, signs in memory, and wipes PEM bytes.
 type Agent struct {
@@ -38,9 +41,11 @@ type Agent struct {
 	cachePath string
 	client    opclient.Client
 	policy    *policy.Policy
+	keyFilter string
 
 	mu        sync.Mutex
 	entries   []CacheEntry
+	updatedAt time.Time
 	loaded    bool
 	refreshed bool
 }
@@ -67,15 +72,63 @@ func NewAgent(ctx context.Context, cfg AgentConfig) (*Agent, error) {
 		cachePath: cfg.CachePath,
 		client:    cfg.Client,
 		policy:    cfg.Policy,
+		keyFilter: strings.TrimSpace(cfg.KeyFilter),
+		refreshed: cfg.AlreadyRefreshed,
 	}, nil
 }
 
-// List returns the public keys available in allowlisted vaults without resolving any
-// private keys. If the cache file is missing or empty on first run, triggers at most
-// one auto-refresh from 1Password.
+// EnsurePublicKey ensures the agent's cache is warm and fresh before ssh-keygen starts.
+// If the cache is missing, empty, past EffectiveCacheTTL(), or does not contain pubKey,
+// it performs at most ONE RefreshCache call from 1Password.
+func (a *Agent) EnsurePublicKey(ctx context.Context, pubKey ssh.PublicKey) error {
+	if ctx == nil {
+		ctx = a.ctx
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	entries, err := a.ensureEntriesLocked(false)
+	needRefresh := false
+	switch {
+	case errors.Is(err, ErrCacheNotFound):
+		needRefresh = true
+	case err != nil:
+		return a.scrubErr(nil, err)
+	case len(entries) == 0:
+		needRefresh = true
+	default:
+		ttl := EffectiveCacheTTL()
+		if ttl > 0 && !a.updatedAt.IsZero() && time.Since(a.updatedAt) > ttl {
+			needRefresh = true
+		} else if pubKey != nil {
+			if _, ok := matchEntryByBlob(entries, pubKey.Marshal()); !ok {
+				needRefresh = true
+			}
+		}
+	}
+
+	if needRefresh && !a.refreshed {
+		a.refreshed = true
+		c, rErr := RefreshCache(ctx, a.cachePath, a.client, a.policy)
+		if rErr != nil {
+			return a.scrubErr(nil, rErr)
+		}
+		a.entries = c.Entries
+		a.updatedAt = c.UpdatedAt
+		a.loaded = true
+	}
+	return nil
+}
+
+// List returns the public keys available in allowlisted vaults (narrowed by KeyFilter
+// when configured) without resolving any private keys. If the cache file is missing or
+// empty on first run, triggers at most one auto-refresh from 1Password.
 func (a *Agent) List() ([]*agent.Key, error) {
 	a.mu.Lock()
 	entries, err := a.ensureEntriesLocked(true)
+	if err == nil && a.keyFilter != "" {
+		entries, err = a.filterByKeySelectorLocked(entries)
+	}
 	a.mu.Unlock()
 	if err != nil {
 		return nil, a.scrubErr(nil, err)
@@ -120,9 +173,12 @@ func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 		return nil, a.scrubErr(nil, err)
 	}
 
-	// Defense in depth: re-verify vault allowlist immediately before resolving secret.
+	// Defense in depth: re-verify vault allowlist and optional KeyFilter before resolving secret.
 	if a.policy == nil || !a.policy.IsVaultAllowed(entry.VaultID, entry.VaultTitle) {
 		return nil, fmt.Errorf("vault %q is not allowlisted in effective policy", entry.VaultTitle)
+	}
+	if a.keyFilter != "" && !MatchesKeyFilter(entry, a.keyFilter) {
+		return nil, fmt.Errorf("SSH key %q is not permitted by sshHostKeys selector %q", entry.ItemTitle, a.keyFilter)
 	}
 
 	rawSecret, err := a.client.ResolveSecret(a.ctx, entry.OpRef)
@@ -208,6 +264,9 @@ func (a *Agent) findEntryForPublicKey(targetBlob []byte, targetFP string) (Cache
 	if err != nil && !errors.Is(err, ErrCacheNotFound) {
 		return CacheEntry{}, err
 	}
+	if a.keyFilter != "" {
+		entries = FilterEntriesByKeySelector(entries, a.keyFilter)
+	}
 	if entry, ok := matchEntryByBlob(entries, targetBlob); ok {
 		return entry, nil
 	}
@@ -218,15 +277,57 @@ func (a *Agent) findEntryForPublicKey(targetBlob []byte, targetFP string) (Cache
 		if rErr != nil {
 			return CacheEntry{}, rErr
 		}
+		if a.keyFilter != "" {
+			refreshed = FilterEntriesByKeySelector(refreshed, a.keyFilter)
+		}
 		if entry, ok := matchEntryByBlob(refreshed, targetBlob); ok {
 			return entry, nil
 		}
 	}
 
+	if a.keyFilter != "" {
+		return CacheEntry{}, fmt.Errorf(
+			"no matching SSH key (%s) for sshHostKeys selector %q found in allowlisted 1Password vaults (available keys: %s)",
+			targetFP, a.keyFilter, formatAvailableKeyTitles(a.entries),
+		)
+	}
 	return CacheEntry{}, fmt.Errorf(
 		"no matching SSH key (%s) found in allowlisted 1Password vaults; run `agy-1pass ssh refresh` and `agy-1pass ssh list` to inspect available keys",
 		targetFP,
 	)
+}
+
+func (a *Agent) filterByKeySelectorLocked(entries []CacheEntry) ([]CacheEntry, error) {
+	matched := FilterEntriesByKeySelector(entries, a.keyFilter)
+	if len(matched) > 0 {
+		return matched, nil
+	}
+	if !a.refreshed {
+		refreshed, err := a.refreshLocked()
+		if err != nil {
+			return nil, err
+		}
+		matched = FilterEntriesByKeySelector(refreshed, a.keyFilter)
+		if len(matched) > 0 {
+			return matched, nil
+		}
+		entries = refreshed
+	}
+	return nil, fmt.Errorf(
+		"no SSH key matching sshHostKeys selector %q found in allowlisted vaults (available keys: %s); update via `agy-1pass policy set-ssh-host` or run `agy-1pass ssh refresh`",
+		a.keyFilter, formatAvailableKeyTitles(entries),
+	)
+}
+
+func formatAvailableKeyTitles(entries []CacheEntry) string {
+	if len(entries) == 0 {
+		return "none"
+	}
+	titles := make([]string, 0, len(entries))
+	for _, e := range entries {
+		titles = append(titles, formatKeyComment(e))
+	}
+	return strings.Join(titles, ", ")
 }
 
 func (a *Agent) tryRefreshStaleEntry(targetBlob []byte, prevOpRef string) (CacheEntry, bool) {
@@ -251,9 +352,11 @@ func (a *Agent) ensureEntriesLocked(autoRefreshIfEmpty bool) ([]CacheEntry, erro
 		c, err := LoadCache(a.cachePath, a.policy)
 		if err == nil {
 			a.entries = c.Entries
+			a.updatedAt = c.UpdatedAt
 			a.loaded = true
 		} else if errors.Is(err, ErrCacheNotFound) {
 			a.entries = nil
+			a.updatedAt = time.Time{}
 			a.loaded = true
 			if !autoRefreshIfEmpty {
 				return nil, ErrCacheNotFound
@@ -277,6 +380,7 @@ func (a *Agent) refreshLocked() ([]CacheEntry, error) {
 		return nil, err
 	}
 	a.entries = c.Entries
+	a.updatedAt = c.UpdatedAt
 	a.loaded = true
 	return append([]CacheEntry(nil), a.entries...), nil
 }

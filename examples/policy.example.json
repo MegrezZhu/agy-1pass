@@ -4,6 +4,7 @@
   "allowedVaults": [],
   "allowedEnvironments": [],
   "allowedHosts": {},
+  "sshHostKeys": {},
   "workspaces": {
     "/path/to/my-app": {
       "allowedVaults": [
@@ -16,6 +17,9 @@
         "OPENAI_API_KEY": [
           "api.openai.com"
         ]
+      },
+      "sshHostKeys": {
+        "github.com": "GitHub"
       }
     }
   }

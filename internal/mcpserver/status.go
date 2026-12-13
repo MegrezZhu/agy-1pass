@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -71,6 +72,10 @@ type SetupStatusOutput struct {
 	ManifestSecretCount      int                `json:"manifest_secret_count"`
 	SSHCacheExists           bool               `json:"ssh_cache_exists"`
 	SSHCachedKeyCount        int                `json:"ssh_cached_key_count"`
+	SSHCacheUpdatedAt        string             `json:"ssh_cache_updated_at,omitempty"`
+	SSHCacheAge              string             `json:"ssh_cache_age,omitempty"`
+	SSHCacheStale            bool               `json:"ssh_cache_stale"`
+	SSHCachedKeys            []string           `json:"ssh_cached_keys,omitempty"`
 	RecommendedInitCommand   string             `json:"recommended_init_command"`
 	Checks                   []SetupStatusCheck `json:"checks"`
 }
@@ -171,12 +176,33 @@ func (b *Broker) handleSetupStatus(ctx context.Context, req *mcp.CallToolRequest
 		}
 	}
 
-	cachePath := sshagent.CachePath(b.policyPath)
-	sshCacheExists := regularFileExists(cachePath)
+	sshCacheExists := false
 	sshCachedKeyCount := 0
-	if sshCacheExists {
-		if c, cErr := sshagent.LoadCache(cachePath, effPol); cErr == nil && c != nil {
-			sshCachedKeyCount = len(c.Entries)
+	sshCacheUpdatedAt := ""
+	sshCacheAge := ""
+	sshCacheStale := false
+	var sshCachedKeys []string
+	if info, cErr := sshagent.CacheInfo(b.policyPath, effPol); cErr == nil && info != nil {
+		sshCacheExists = info.Exists
+		sshCachedKeyCount = len(info.Entries)
+		sshCacheStale = info.Stale
+		if info.Exists && !info.UpdatedAt.IsZero() {
+			sshCacheUpdatedAt = info.UpdatedAt.UTC().Format(time.RFC3339)
+			sshCacheAge = sshagent.FormatAge(info.Age)
+		}
+		if len(info.Entries) > 0 {
+			sshCachedKeys = make([]string, 0, len(info.Entries))
+			for _, e := range info.Entries {
+				title := strings.TrimSpace(e.ItemTitle)
+				if title == "" {
+					title = e.ItemID
+				}
+				if vt := strings.TrimSpace(e.VaultTitle); vt != "" {
+					sshCachedKeys = append(sshCachedKeys, fmt.Sprintf("%s (%s)", title, vt))
+				} else {
+					sshCachedKeys = append(sshCachedKeys, title)
+				}
+			}
 		}
 	}
 
@@ -295,12 +321,30 @@ func (b *Broker) handleSetupStatus(ctx context.Context, req *mcp.CallToolRequest
 
 	// 6. Git SSH public-key cache
 	if sshCacheExists && sshCachedKeyCount > 0 {
-		checks = append(checks, SetupStatusCheck{
-			ID:     "ssh_cache",
-			Label:  "Git SSH public-key cache",
-			Status: "pass",
-			Detail: fmt.Sprintf("%d allowlisted SSH public key(s) cached for headless git push & commit signing.", sshCachedKeyCount),
-		})
+		ageNote := ""
+		if sshCacheAge != "" {
+			if sshCacheStale {
+				ageNote = fmt.Sprintf(" (stale — updated %s)", sshCacheAge)
+			} else {
+				ageNote = fmt.Sprintf(" (updated %s)", sshCacheAge)
+			}
+		}
+		keySummary := strings.Join(sshCachedKeys, ", ")
+		if sshCacheStale {
+			checks = append(checks, SetupStatusCheck{
+				ID:     "ssh_cache",
+				Label:  "Git SSH public-key cache",
+				Status: "warn",
+				Detail: fmt.Sprintf("%d allowlisted SSH public key(s) cached%s: %s. Auto-refreshes on next git push/commit or run `agy-1pass ssh refresh`.", sshCachedKeyCount, ageNote, keySummary),
+			})
+		} else {
+			checks = append(checks, SetupStatusCheck{
+				ID:     "ssh_cache",
+				Label:  "Git SSH public-key cache",
+				Status: "pass",
+				Detail: fmt.Sprintf("%d allowlisted SSH public key(s) cached%s: %s.", sshCachedKeyCount, ageNote, keySummary),
+			})
+		}
 	} else {
 		checks = append(checks, SetupStatusCheck{
 			ID:     "ssh_cache",
@@ -335,6 +379,10 @@ func (b *Broker) handleSetupStatus(ctx context.Context, req *mcp.CallToolRequest
 		ManifestSecretCount:      manifestSecretCount,
 		SSHCacheExists:           sshCacheExists,
 		SSHCachedKeyCount:        sshCachedKeyCount,
+		SSHCacheUpdatedAt:        sshCacheUpdatedAt,
+		SSHCacheAge:              sshCacheAge,
+		SSHCacheStale:            sshCacheStale,
+		SSHCachedKeys:            sshCachedKeys,
 		RecommendedInitCommand:   recommendedCmd,
 		Checks:                   checks,
 	}

@@ -108,6 +108,8 @@ git config user.signingkey "key::ssh-ed25519 AAAA..."              # copy public
 git config commit.gpgsign true
 ```
 
+The public-key cache self-heals automatically (24h soft TTL + auto-refresh on auth/signing misses), Windows `agy-1pass.exe -Y` natively translates WSL POSIX paths (`gpg.ssh.program "/mnt/c/.../agy-1pass.exe"`), and `agy-1pass policy set-ssh-host <host> <key>` pins keys per Git host — see [docs/ssh-git.md](docs/ssh-git.md).
+
 ## Guides & Reference
 
 - **[Git SSH Push & Commit Signing Guide](docs/ssh-git.md)** — Ephemeral lazy SSH agent architecture, `git config` setup, multi-key `~/.ssh/config`, `desktop` vs `service-account` switching, and GitHub troubleshooting.

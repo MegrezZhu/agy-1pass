@@ -587,3 +587,326 @@ func TestCLI_LiveWindowsTopLevelDashYSignAndVerify(t *testing.T) {
 		t.Fatalf("expected -Y verify to make 0 additional ResolveSecret calls, got total %d", mockClient.resolveCalls)
 	}
 }
+
+func TestExtractSSHTargetHost(t *testing.T) {
+	cases := []struct {
+		args []string
+		want string
+	}{
+		{[]string{"git@github.com", "git-upload-pack", "'org/repo.git'"}, "github.com"},
+		{[]string{"-o", "SendEnv=GIT_PROTOCOL", "-p", "2222", "git@GitHub.COM."}, "github.com"},
+		{[]string{"-vT", "-oBatchMode=yes", "-i", "/home/u/.ssh/id", "ssh://git@gitlab.corp.example.com:2222/group/repo.git"}, "gitlab.corp.example.com"},
+		{[]string{"-Tp", "2222", "[git.internal.local]:2222"}, "git.internal.local"},
+		{[]string{"-4", "--", "deploy@192.0.2.10"}, "192.0.2.10"},
+		{[]string{"-o", "BatchMode=yes"}, ""},
+	}
+	for _, tc := range cases {
+		if got := extractSSHTargetHost(tc.args); got != tc.want {
+			t.Fatalf("extractSSHTargetHost(%v) = %q, want %q", tc.args, got, tc.want)
+		}
+	}
+}
+
+func TestCLI_GitSSH_SadPathAutoRefreshRetryAndNoLoop(t *testing.T) {
+	tmpDir := t.TempDir()
+	policyPath := filepath.Join(tmpDir, "policy.json")
+	kr := newMemKeyring()
+	if err := tokenstore.New(policyPath, kr).Set("ops_retry_token_1234567890"); err != nil {
+		t.Fatalf("store.Set: %v", err)
+	}
+	if err := policy.SavePolicy(policyPath, &policy.Policy{
+		AuthMode:      policy.AuthModeServiceAccount,
+		AllowedVaults: []string{"Dev"},
+	}); err != nil {
+		t.Fatalf("SavePolicy: %v", err)
+	}
+
+	pubOld, _, privOld := makeCLITestEd25519(t)
+	pubNew, _, privNew := makeCLITestEd25519(t)
+	seedWarmCache := func() {
+		t.Helper()
+		if err := sshagent.SaveCache(sshagent.CachePath(policyPath), &sshagent.Cache{
+			Version:   sshagent.CacheVersion,
+			UpdatedAt: time.Now().UTC(),
+			Entries: []sshagent.CacheEntry{{
+				PublicKey:  pubOld,
+				VaultID:    "v-dev",
+				VaultTitle: "Dev",
+				ItemID:     "i-old",
+				ItemTitle:  "Old Key",
+				OpRef:      "op://v-dev/i-old/private_key?ssh-format=openssh",
+			}},
+		}); err != nil {
+			t.Fatalf("SaveCache: %v", err)
+		}
+	}
+
+	// 1. Happy path: warm cache -> 0 discovery calls, 1 ssh invocation.
+	seedWarmCache()
+	mockHappy := &cliMockOpClient{
+		vaults: []opclient.VaultMetadata{{ID: "v-dev", Title: "Dev"}},
+	}
+	sshCalls := 0
+	deps := cliDeps{
+		keyring:     kr,
+		newOpClient: func(_ string, _ tokenstore.Keyring) opclient.Client { return mockHappy },
+		getenv:      func(string) string { return "" },
+		environ:     func() []string { return []string{"PATH=/usr/bin"} },
+		findSSHBin:  func() (string, error) { return "/fake/ssh", nil },
+		execSubprocess: func(_ context.Context, _ string, _ []string, _ []string, _ io.Reader, _, _ io.Writer) int {
+			sshCalls++
+			return 0
+		},
+	}
+	var stdout, stderr bytes.Buffer
+	if code := runWithDeps([]string{"git-ssh", "--policy", policyPath, "git@github.com"}, strings.NewReader(""), &stdout, &stderr, deps); code != 0 {
+		t.Fatalf("happy path failed: code=%d stderr=%q", code, stderr.String())
+	}
+	if sshCalls != 1 || mockHappy.discoverCalls != 0 {
+		t.Fatalf("happy path expected sshCalls=1 discover=0, got sshCalls=%d discover=%d", sshCalls, mockHappy.discoverCalls)
+	}
+
+	// 2. Sad path (rotated/new key in 1Password): 1st ssh exits 255 Permission denied (publickey) ->
+	// triggers 1 DiscoverSSHKeys refresh -> key set changed -> retries ONCE and succeeds!
+	seedWarmCache()
+	mockRotated := &cliMockOpClient{
+		vaults: []opclient.VaultMetadata{{ID: "v-dev", Title: "Dev"}},
+		discovered: map[string][]opclient.SSHKeyItem{
+			"v-dev": {{
+				VaultID:    "v-dev",
+				VaultTitle: "Dev",
+				ItemID:     "i-new",
+				ItemTitle:  "New Key",
+				PublicKey:  pubNew,
+				OpRef:      "op://v-dev/i-new/private_key?ssh-format=openssh",
+			}},
+		},
+		resolvedSecrets: map[string]string{
+			"op://v-dev/i-new/private_key?ssh-format=openssh": privNew,
+		},
+	}
+	sshCalls = 0
+	deps.newOpClient = func(_ string, _ tokenstore.Keyring) opclient.Client { return mockRotated }
+	deps.execSubprocess = func(_ context.Context, _ string, _ []string, _ []string, _ io.Reader, _, errW io.Writer) int {
+		sshCalls++
+		if sshCalls == 1 {
+			_, _ = io.WriteString(errW, "git@github.com: Permission denied (publickey).\n")
+			return 255
+		}
+		return 0
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := runWithDeps([]string{"git-ssh", "--policy", policyPath, "git@github.com"}, strings.NewReader(""), &stdout, &stderr, deps); code != 0 {
+		t.Fatalf("sad-path retry failed: code=%d stderr=%q", code, stderr.String())
+	}
+	if sshCalls != 2 || mockRotated.discoverCalls != 1 {
+		t.Fatalf("expected sshCalls=2 and discover=1 on rotated key, got sshCalls=%d discover=%d", sshCalls, mockRotated.discoverCalls)
+	}
+	if !strings.Contains(stderr.String(), "refreshed cache from 1Password and retrying once") {
+		t.Fatalf("expected retry notice on stderr, got %q", stderr.String())
+	}
+
+	// 3. Sad path (keys UNCHANGED): 1st ssh exits 255 Too many authentication failures ->
+	// triggers 1 refresh -> keys unchanged -> NO 2nd retry, returns 255!
+	seedWarmCache()
+	mockSame := &cliMockOpClient{
+		vaults: []opclient.VaultMetadata{{ID: "v-dev", Title: "Dev"}},
+		discovered: map[string][]opclient.SSHKeyItem{
+			"v-dev": {{
+				VaultID:    "v-dev",
+				VaultTitle: "Dev",
+				ItemID:     "i-old",
+				ItemTitle:  "Old Key",
+				PublicKey:  pubOld,
+				OpRef:      "op://v-dev/i-old/private_key?ssh-format=openssh",
+			}},
+		},
+		resolvedSecrets: map[string]string{
+			"op://v-dev/i-old/private_key?ssh-format=openssh": privOld,
+		},
+	}
+	sshCalls = 0
+	deps.newOpClient = func(_ string, _ tokenstore.Keyring) opclient.Client { return mockSame }
+	deps.execSubprocess = func(_ context.Context, _ string, _ []string, _ []string, _ io.Reader, _, errW io.Writer) int {
+		sshCalls++
+		_, _ = io.WriteString(errW, "Received disconnect from 140.82.114.4 port 22:2: Too many authentication failures\n")
+		return 255
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := runWithDeps([]string{"git-ssh", "--policy", policyPath, "git@github.com"}, strings.NewReader(""), &stdout, &stderr, deps); code != 255 {
+		t.Fatalf("expected exit 255 when keys unchanged, got %d", code)
+	}
+	if sshCalls != 1 || mockSame.discoverCalls != 1 {
+		t.Fatalf("expected sshCalls=1 and discover=1 when keys unchanged, got sshCalls=%d discover=%d", sshCalls, mockSame.discoverCalls)
+	}
+}
+
+func TestCLI_GitSign_PreflightCacheMissRefresh(t *testing.T) {
+	tmpDir := t.TempDir()
+	policyPath := filepath.Join(tmpDir, "policy.json")
+	kr := newMemKeyring()
+	if err := tokenstore.New(policyPath, kr).Set("ops_preflight_token_1234567890"); err != nil {
+		t.Fatalf("store.Set: %v", err)
+	}
+	if err := policy.SavePolicy(policyPath, &policy.Policy{
+		AuthMode:      policy.AuthModeServiceAccount,
+		AllowedVaults: []string{"Dev"},
+	}); err != nil {
+		t.Fatalf("SavePolicy: %v", err)
+	}
+
+	pubOld, _, _ := makeCLITestEd25519(t)
+	pubNew, _, privNew := makeCLITestEd25519(t)
+	const newRef = "op://v-dev/i-new/private_key?ssh-format=openssh"
+
+	// Cache only has pubOld, while -f requests pubNew!
+	if err := sshagent.SaveCache(sshagent.CachePath(policyPath), &sshagent.Cache{
+		Version:   sshagent.CacheVersion,
+		UpdatedAt: time.Now().UTC(),
+		Entries: []sshagent.CacheEntry{{
+			PublicKey:  pubOld,
+			VaultID:    "v-dev",
+			VaultTitle: "Dev",
+			ItemID:     "i-old",
+			ItemTitle:  "Old Key",
+			OpRef:      "op://v-dev/i-old/private_key?ssh-format=openssh",
+		}},
+	}); err != nil {
+		t.Fatalf("SaveCache: %v", err)
+	}
+
+	mockClient := &cliMockOpClient{
+		vaults: []opclient.VaultMetadata{{ID: "v-dev", Title: "Dev"}},
+		discovered: map[string][]opclient.SSHKeyItem{
+			"v-dev": {{
+				VaultID:    "v-dev",
+				VaultTitle: "Dev",
+				ItemID:     "i-new",
+				ItemTitle:  "New Signing Key",
+				PublicKey:  pubNew,
+				OpRef:      newRef,
+			}},
+		},
+		resolvedSecrets: map[string]string{newRef: privNew},
+	}
+
+	pubFile := filepath.Join(tmpDir, "new-signing.pub")
+	if err := os.WriteFile(pubFile, []byte(pubNew+"\n"), 0o600); err != nil {
+		t.Fatalf("write pubFile: %v", err)
+	}
+
+	discoveredBeforeKeygen := 0
+	deps := cliDeps{
+		keyring:       kr,
+		newOpClient:   func(_ string, _ tokenstore.Keyring) opclient.Client { return mockClient },
+		getenv:        func(string) string { return "" },
+		findKeygenBin: func() (string, error) { return "/fake/ssh-keygen", nil },
+		execSubprocess: func(_ context.Context, _ string, _ []string, _ []string, _ io.Reader, _, _ io.Writer) int {
+			discoveredBeforeKeygen = mockClient.discoverCalls
+			return 0
+		},
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := runWithDeps(
+		[]string{"git-sign", "--policy", policyPath, "-Y", "sign", "-n", "git", "-f", pubFile, "payload.txt"},
+		strings.NewReader(""), &stdout, &stderr, deps,
+	)
+	if code != 0 {
+		t.Fatalf("git-sign preflight failed (code %d): stderr=%q", code, stderr.String())
+	}
+	if discoveredBeforeKeygen != 1 {
+		t.Fatalf("expected pre-flight DiscoverSSHKeys BEFORE ssh-keygen started, got %d", discoveredBeforeKeygen)
+	}
+}
+
+func TestCLI_PolicySetUnsetSSHHost_AndSSHListCacheAge(t *testing.T) {
+	tmpDir := t.TempDir()
+	policyPath := filepath.Join(tmpDir, "policy.json")
+	wsDir := filepath.Join(tmpDir, "repo-ws")
+	if err := os.MkdirAll(wsDir, 0o700); err != nil {
+		t.Fatalf("mkdir wsDir: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	// Reject blanket wildcard "*"
+	if code := runWithDeps([]string{"policy", "--policy", policyPath, "set-ssh-host", "*", "AnyKey"}, strings.NewReader(""), &stdout, &stderr, cliDeps{}); code == 0 {
+		t.Fatalf("expected set-ssh-host '*' to fail")
+	}
+
+	// Set global and workspace sshHostKeys.
+	stdout.Reset()
+	stderr.Reset()
+	if code := runWithDeps([]string{"policy", "--policy", policyPath, "set-ssh-host", "GitHub.com", "Personal Key"}, strings.NewReader(""), &stdout, &stderr, cliDeps{}); code != 0 {
+		t.Fatalf("set-ssh-host global failed: code=%d stderr=%q", code, stderr.String())
+	}
+	if code := runWithDeps([]string{"policy", "--policy", policyPath, "--workspace", wsDir, "set-ssh-host", "github.com", "Work Key"}, strings.NewReader(""), &stdout, &stderr, cliDeps{}); code != 0 {
+		t.Fatalf("set-ssh-host workspace failed: code=%d stderr=%q", code, stderr.String())
+	}
+
+	pol, err := policy.LoadPolicy(policyPath)
+	if err != nil {
+		t.Fatalf("LoadPolicy: %v", err)
+	}
+	if sel, ok := pol.ResolveSSHHostKey("github.com"); !ok || sel != "Personal Key" {
+		t.Fatalf("global sshHostKeys = (%q, %v)", sel, ok)
+	}
+	eff, _ := pol.EffectivePolicy(wsDir)
+	if sel, ok := eff.ResolveSSHHostKey("github.com"); !ok || sel != "Work Key" {
+		t.Fatalf("workspace sshHostKeys = (%q, %v)", sel, ok)
+	}
+
+	// Doctor displays SSH host keys count and mapping.
+	stdout.Reset()
+	stderr.Reset()
+	if code := runWithDeps([]string{"doctor", "--policy", policyPath, "--workspace", wsDir}, strings.NewReader(""), &stdout, &stderr, cliDeps{keyring: newMemKeyring()}); code != 0 {
+		t.Fatalf("doctor failed: code=%d stderr=%q", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "SSH host keys: 1 rule(s)") || !strings.Contains(stdout.String(), "github.com -> Personal Key") || !strings.Contains(stdout.String(), "Eff SSH keys: 1 rule(s)") {
+		t.Fatalf("unexpected doctor sshHostKeys output:\n%s", stdout.String())
+	}
+
+	// Unset workspace mapping -> falls back to global.
+	stdout.Reset()
+	stderr.Reset()
+	if code := runWithDeps([]string{"policy", "--policy", policyPath, "--workspace", wsDir, "unset-ssh-host", "github.com"}, strings.NewReader(""), &stdout, &stderr, cliDeps{}); code != 0 {
+		t.Fatalf("unset-ssh-host workspace failed: code=%d stderr=%q", code, stderr.String())
+	}
+	pol2, _ := policy.LoadPolicy(policyPath)
+	eff2, _ := pol2.EffectivePolicy(wsDir)
+	if sel, ok := eff2.ResolveSSHHostKey("github.com"); !ok || sel != "Personal Key" {
+		t.Fatalf("after unset workspace, expected fallback to Personal Key, got (%q, %v)", sel, ok)
+	}
+
+	// Also test `ssh list` prints cache age & stale status cleanly.
+	if code := runWithDeps([]string{"policy", "--policy", policyPath, "allow-vault", "Dev"}, strings.NewReader(""), &stdout, &stderr, cliDeps{}); code != 0 {
+		t.Fatalf("allow-vault failed: code=%d stderr=%q", code, stderr.String())
+	}
+	pubLine, _, _ := makeCLITestEd25519(t)
+	oldTime := time.Now().UTC().Add(-48 * time.Hour)
+	if err := sshagent.SaveCache(sshagent.CachePath(policyPath), &sshagent.Cache{
+		Version:   sshagent.CacheVersion,
+		UpdatedAt: oldTime,
+		Entries: []sshagent.CacheEntry{{
+			PublicKey:  pubLine,
+			VaultID:    "v-dev",
+			VaultTitle: "Dev",
+			ItemID:     "i-1",
+			ItemTitle:  "Aged Key",
+			OpRef:      "op://v-dev/i-1/private_key?ssh-format=openssh",
+			UpdatedAt:  oldTime,
+		}},
+	}); err != nil {
+		t.Fatalf("SaveCache: %v", err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := runWithDeps([]string{"ssh", "--policy", policyPath, "list"}, strings.NewReader(""), &stdout, &stderr, cliDeps{keyring: newMemKeyring()}); code != 0 {
+		t.Fatalf("ssh list failed: code=%d stderr=%q", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "SSH public-key cache: 1 key(s), updated 2d ago (stale") || !strings.Contains(stdout.String(), "Aged Key") {
+		t.Fatalf("expected stale cache age header in ssh list:\n%s", stdout.String())
+	}
+}
