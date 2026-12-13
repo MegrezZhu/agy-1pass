@@ -1,5 +1,7 @@
 # `agy-1pass` — 1Password for Antigravity
 
+> **Unofficial community plugin:** `agy-1pass` is an independent open-source project and is **not** affiliated with, endorsed by, or maintained by 1Password (AgileBits Inc.) or Google. *1Password* and *Antigravity* are trademarks of their respective owners.
+
 A native **Google Antigravity** plugin and local Go credential broker that lets AI coding agents work with 1Password Environments, API keys, local runtime secrets, and Git SSH keys across Windows, macOS, and Linux — **without exposing raw secret values to the LLM context, transcripts, or `.env` files on disk**.
 
 ## How It Works
@@ -110,4 +112,8 @@ git config commit.gpgsign true
 
 - **[Git SSH Push & Commit Signing Guide](docs/ssh-git.md)** — Ephemeral lazy SSH agent architecture, `git config` setup, multi-key `~/.ssh/config`, `desktop` vs `service-account` switching, and GitHub troubleshooting.
 - **[Security Model, Auth Modes & Per-Workspace Policy](docs/security-and-policy.md)** — Out-of-workspace `policy.json` precedence, per-workspace `"workspaces"` scoping, MCP `roots` anti-spoofing, AES-256-GCM keyring storage, and honest threat-model boundaries.
-- **[CLI, MCP Tools & Maintainer Reference](docs/cli-reference.md)** — Complete `agy-1pass` CLI reference, all 7 broker MCP tools, `1password-mcp` tool matrix, manifest schema, and GitHub Actions CI/Release workflow guide.
+- **[CLI, MCP Tools & Maintainer Reference](docs/cli-reference.md)** — Complete `agy-1pass` CLI reference, all 8 broker MCP tools, `1password-mcp` tool matrix, manifest schema, and GitHub Actions CI/Release workflow guide.
+
+## License
+
+Licensed under the [Apache License 2.0](LICENSE).
