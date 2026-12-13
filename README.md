@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.svg" alt="agy-1pass logo" width="96" height="96">
+</p>
+
 # `agy-1pass` — 1Password for Antigravity
 
 > **Unofficial community plugin:** `agy-1pass` is an independent open-source project and is **not** affiliated with, endorsed by, or maintained by 1Password (AgileBits Inc.) or Google. *1Password* and *Antigravity* are trademarks of their respective owners.

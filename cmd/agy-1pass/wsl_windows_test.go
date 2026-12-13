@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -292,35 +293,23 @@ func TestWSLHardening_UserOnlyNTFSDACL_PrivateKeyGuard_AndExclusiveSigWrite(t *t
 	if err != nil {
 		t.Fatalf("GetNamedSecurityInfo: %v", err)
 	}
-	gotSDDL := sd.String()
-	if !strings.Contains(gotSDDL, "D:P") {
-		t.Fatalf("expected protected DACL (D:P), got %q", gotSDDL)
+	if err := verifyUserOnlyNTFSDACL(sd.String(), userSID); err != nil {
+		t.Fatalf("NTFS DACL verification failed: %v", err)
 	}
-	if !strings.Contains(gotSDDL, userSID) {
-		t.Fatalf("expected current user SID %q in DACL, got %q", userSID, gotSDDL)
+
+	// Unit-check verifyUserOnlyNTFSDACL across normal SIDs, GitHub windows-latest RID -500 ("LA"),
+	// and rejection of any non-current-user trustee.
+	if err := verifyUserOnlyNTFSDACL("D:PAI(A;;FA;;;LA)(A;OICIIO;GA;;;LA)", "S-1-5-21-305700462-3032579219-2959144209-500"); err != nil {
+		t.Fatalf("expected RID -500 LA SDDL alias to pass: %v", err)
 	}
-	// Windows NTFS canonicalizes D:P(A;OICI;GA;;;<sid>) into two ACEs for the SAME user SID:
-	// one for the directory itself (FA) and one inherit-only (OICIIO;GA) for child objects.
-	// Verify EVERY ACE in the DACL strictly names ONLY userSID and no other principal!
-	aceStart := strings.Index(gotSDDL, "(")
-	if aceStart < 0 {
-		t.Fatalf("expected at least 1 ACE in NTFS DACL, got %q", gotSDDL)
+	if err := verifyUserOnlyNTFSDACL("D:PAI(A;;FA;;;LA)", "S-1-5-21-1017445135-1474886333-1911273765-1001"); err == nil {
+		t.Fatalf("expected LA trustee to fail when current user is not RID -500")
 	}
-	aceCount := 0
-	for rest := gotSDDL[aceStart:]; len(rest) > 0; {
-		end := strings.Index(rest, ")")
-		if end < 0 {
-			t.Fatalf("malformed ACE in SDDL %q", gotSDDL)
-		}
-		ace := rest[:end+1]
-		aceCount++
-		if !strings.HasSuffix(ace, ";;;"+userSID+")") {
-			t.Fatalf("unexpected non-current-user ACE %q in NTFS DACL %q (want only SID %q)", ace, gotSDDL, userSID)
-		}
-		rest = rest[end+1:]
+	if err := verifyUserOnlyNTFSDACL("D:PAI(A;;FA;;;S-1-5-21-1-2-3-1001)(A;;FR;;;WD)", "S-1-5-21-1-2-3-1001"); err == nil {
+		t.Fatalf("expected Everyone (WD) ACE to be rejected")
 	}
-	if aceCount == 0 {
-		t.Fatalf("expected at least 1 ACE in NTFS DACL, got %q", gotSDDL)
+	if err := verifyUserOnlyNTFSDACL("D:(A;;FA;;;S-1-5-21-1-2-3-1001)", "S-1-5-21-1-2-3-1001"); err == nil {
+		t.Fatalf("expected unprotected DACL (missing D:P) to be rejected")
 	}
 
 	// 2. Reject any private key file passed to -f in -Y sign (both POSIX WSL & native paths).
@@ -370,4 +359,36 @@ func TestWSLHardening_UserOnlyNTFSDACL_PrivateKeyGuard_AndExclusiveSigWrite(t *t
 	if err := prep.FinalizeSignOutputs(); err == nil || !errors.Is(err, os.ErrExist) {
 		t.Fatalf("expected FinalizeSignOutputs to fail with os.ErrExist on existing file, got %v", err)
 	}
+}
+
+// verifyUserOnlyNTFSDACL checks that gotSDDL is a protected DACL ("D:P") where EVERY
+// ACE trustee strictly names userSID (or SDDL alias "LA" when userSID is the built-in
+// RID -500 Local Administrator account, as on GitHub Actions windows-latest).
+func verifyUserOnlyNTFSDACL(gotSDDL, userSID string) error {
+	if !strings.Contains(gotSDDL, "D:P") {
+		return fmt.Errorf("expected protected DACL (D:P), got %q", gotSDDL)
+	}
+	aceStart := strings.Index(gotSDDL, "(")
+	if aceStart < 0 {
+		return fmt.Errorf("expected at least 1 ACE in NTFS DACL, got %q", gotSDDL)
+	}
+	isLocalAdminRID := strings.HasSuffix(userSID, "-500")
+	aceCount := 0
+	for rest := gotSDDL[aceStart:]; len(rest) > 0; {
+		end := strings.Index(rest, ")")
+		if end < 0 {
+			return fmt.Errorf("malformed ACE in SDDL %q", gotSDDL)
+		}
+		ace := rest[:end+1]
+		aceCount++
+		matchesUser := strings.HasSuffix(ace, ";;;"+userSID+")") || (isLocalAdminRID && strings.HasSuffix(ace, ";;;LA)"))
+		if !matchesUser {
+			return fmt.Errorf("unexpected non-current-user ACE %q in NTFS DACL %q (want only SID %q)", ace, gotSDDL, userSID)
+		}
+		rest = rest[end+1:]
+	}
+	if aceCount == 0 {
+		return fmt.Errorf("expected at least 1 ACE in NTFS DACL, got %q", gotSDDL)
+	}
+	return nil
 }

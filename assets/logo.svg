@@ -1,15 +1,40 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-label="1Password for Antigravity">
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-label="agy-1pass Orbital Vault logo">
   <defs>
-    <linearGradient id="shield-grad" x1="22" y1="12" x2="106" y2="116" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#1A8CFF"/>
-      <stop offset="55%" stop-color="#0A66FF"/>
-      <stop offset="100%" stop-color="#0544C8"/>
+    <linearGradient id="a-bg" x1="12" y1="10" x2="116" y2="118" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="55%" stop-color="#1E3A8A"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </linearGradient>
+    <linearGradient id="a-border" x1="10" y1="10" x2="118" y2="118" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#60A5FA" stop-opacity="0.18"/>
+    </linearGradient>
+    <radialGradient id="a-glow" cx="64" cy="64" r="36" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="a-core" x1="42" y1="40" x2="86" y2="88" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#1D4ED8"/>
+    </linearGradient>
+    <linearGradient id="a-orbit" x1="20" y1="64" x2="108" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0284C7"/>
+      <stop offset="55%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#E0F2FE"/>
     </linearGradient>
   </defs>
-  <path d="M64 12 L106 26 V62 C106 89 87 107 64 116 C41 107 22 89 22 62 V26 Z" fill="url(#shield-grad)"/>
-  <path d="M64 17.5 L100.5 29.8 V62 C100.5 85.8 83.8 102 64 110.2 C44.2 102 27.5 85.8 27.5 62 V29.8 Z" fill="none" stroke="#FFFFFF" stroke-opacity="0.24" stroke-width="2"/>
-  <path d="M52 57 V46 A12 12 0 0 1 76 46 V57" fill="none" stroke="#FFFFFF" stroke-width="6.5" stroke-linecap="round"/>
-  <rect x="42" y="55" width="44" height="34" rx="8" fill="#FFFFFF"/>
-  <circle cx="64" cy="68.5" r="4.8" fill="#0752DF"/>
-  <path d="M61.6 71.5 H66.4 L67.4 80.5 A1.6 1.6 0 0 1 65.8 82.2 H62.2 A1.6 1.6 0 0 1 60.6 80.5 Z" fill="#0752DF"/>
+  <rect x="10" y="10" width="108" height="108" rx="28" fill="url(#a-bg)" stroke="url(#a-border)" stroke-width="2"/>
+  <circle cx="64" cy="64" r="36" fill="url(#a-glow)"/>
+  <g transform="rotate(-28 64 64)">
+    <path d="M 20 64 A 44 17 0 0 1 108 64" fill="none" stroke="#7DD3FC" stroke-opacity="0.45" stroke-width="3.5" stroke-linecap="round"/>
+  </g>
+  <circle cx="64" cy="64" r="25" fill="url(#a-core)" stroke="#E0F2FE" stroke-opacity="0.65" stroke-width="2"/>
+  <circle cx="64" cy="64" r="18.5" fill="#FFFFFF"/>
+  <circle cx="64" cy="59.5" r="4.8" fill="#0B3B99"/>
+  <path d="M 61.5 63 H 66.5 L 67.8 73.8 A 1.7 1.7 0 0 1 66.1 75.6 H 61.9 A 1.7 1.7 0 0 1 60.2 73.8 Z" fill="#0B3B99"/>
+  <g transform="rotate(-28 64 64)">
+    <path d="M 108 64 A 44 17 0 0 1 20 64" fill="none" stroke="url(#a-orbit)" stroke-width="4.5" stroke-linecap="round"/>
+    <circle cx="96" cy="75.7" r="7.5" fill="#38BDF8" fill-opacity="0.35"/>
+    <circle cx="96" cy="75.7" r="4.2" fill="#FFFFFF"/>
+  </g>
 </svg>
