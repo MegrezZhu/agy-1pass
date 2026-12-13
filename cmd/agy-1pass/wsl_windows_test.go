@@ -7,11 +7,14 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/windows"
 
 	"agy-1pass/internal/opclient"
 	"agy-1pass/internal/policy"
@@ -265,5 +268,106 @@ func TestWSL_LiveWindowsSignAndVerifyEndToEnd(t *testing.T) {
 	wslVerifyCmd.Stdin = strings.NewReader(payloadBody)
 	if out, err := wslVerifyCmd.CombinedOutput(); err != nil {
 		t.Fatalf("native WSL ssh-keygen -Y verify failed: %v\noutput:\n%s", err, string(out))
+	}
+}
+
+func TestWSLHardening_UserOnlyNTFSDACL_PrivateKeyGuard_AndExclusiveSigWrite(t *testing.T) {
+	// 1. Explicit current-user-SID-only protected NTFS DACL on staging directory.
+	stageDir := filepath.Join(t.TempDir(), "stage")
+	if err := os.MkdirAll(stageDir, 0o700); err != nil {
+		t.Fatalf("mkdir stageDir: %v", err)
+	}
+	if err := applyUserOnlyNTFSDACL(stageDir); err != nil {
+		t.Fatalf("applyUserOnlyNTFSDACL: %v", err)
+	}
+
+	tok := windows.GetCurrentProcessToken()
+	tu, err := tok.GetTokenUser()
+	if err != nil || tu == nil || tu.User.Sid == nil {
+		t.Fatalf("GetTokenUser: %v", err)
+	}
+	userSID := tu.User.Sid.String()
+
+	sd, err := windows.GetNamedSecurityInfo(stageDir, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatalf("GetNamedSecurityInfo: %v", err)
+	}
+	gotSDDL := sd.String()
+	if !strings.Contains(gotSDDL, "D:P") {
+		t.Fatalf("expected protected DACL (D:P), got %q", gotSDDL)
+	}
+	if !strings.Contains(gotSDDL, userSID) {
+		t.Fatalf("expected current user SID %q in DACL, got %q", userSID, gotSDDL)
+	}
+	// Windows NTFS canonicalizes D:P(A;OICI;GA;;;<sid>) into two ACEs for the SAME user SID:
+	// one for the directory itself (FA) and one inherit-only (OICIIO;GA) for child objects.
+	// Verify EVERY ACE in the DACL strictly names ONLY userSID and no other principal!
+	aceStart := strings.Index(gotSDDL, "(")
+	if aceStart < 0 {
+		t.Fatalf("expected at least 1 ACE in NTFS DACL, got %q", gotSDDL)
+	}
+	aceCount := 0
+	for rest := gotSDDL[aceStart:]; len(rest) > 0; {
+		end := strings.Index(rest, ")")
+		if end < 0 {
+			t.Fatalf("malformed ACE in SDDL %q", gotSDDL)
+		}
+		ace := rest[:end+1]
+		aceCount++
+		if !strings.HasSuffix(ace, ";;;"+userSID+")") {
+			t.Fatalf("unexpected non-current-user ACE %q in NTFS DACL %q (want only SID %q)", ace, gotSDDL, userSID)
+		}
+		rest = rest[end+1:]
+	}
+	if aceCount == 0 {
+		t.Fatalf("expected at least 1 ACE in NTFS DACL, got %q", gotSDDL)
+	}
+
+	// 2. Reject any private key file passed to -f in -Y sign (both POSIX WSL & native paths).
+	tmpDir := t.TempDir()
+	privFile := filepath.Join(tmpDir, "id_ed25519")
+	const syntheticPriv = "-----BEGIN OPENSSH PRIVATE KEY-----\nSYNTHETIC_NOT_A_REAL_KEY\n-----END OPENSSH PRIVATE KEY-----\n"
+	if err := os.WriteFile(privFile, []byte(syntheticPriv), 0o600); err != nil {
+		t.Fatalf("write privFile: %v", err)
+	}
+
+	// Native Windows path to private key file is rejected.
+	if _, err := prepareGitSignArgsForHost(context.Background(), []string{"-Y", "sign", "-n", "git", "-f", privFile, "buf"}, true, cliDeps{}); err == nil || !strings.Contains(err.Error(), "refusing private key file") {
+		t.Fatalf("expected native private key file rejection, got %v", err)
+	}
+
+	// WSL POSIX path resolving to private key file is rejected before staging.
+	wslDeps := cliDeps{
+		getenv: func(string) string { return "" },
+		runWslPath: func(_ context.Context, _ string) (string, error) {
+			return privFile, nil
+		},
+	}
+	if _, err := prepareGitSignArgsForHost(context.Background(), []string{"-Y", "sign", "-n", "git", "-f", "/tmp/id_ed25519", "/tmp/buf"}, true, wslDeps); err == nil || !strings.Contains(err.Error(), "refusing private key file") {
+		t.Fatalf("expected WSL private key file rejection, got %v", err)
+	}
+
+	// 3. FinalizeSignOutputs uses O_CREATE|O_EXCL (0o600): succeeds on fresh path, fails if destination already exists!
+	localPayload := filepath.Join(tmpDir, "local-payload")
+	if err := os.WriteFile(localPayload+".sig", []byte("-----BEGIN SSH SIGNATURE-----\nTEST\n-----END SSH SIGNATURE-----\n"), 0o600); err != nil {
+		t.Fatalf("write local sig: %v", err)
+	}
+	destSig := filepath.Join(tmpDir, "dest-payload.sig")
+	prep := &wslSignPrep{
+		stagedOutputs: []stagedSigCopy{{
+			localPayloadPath: localPayload,
+			destSigPath:      destSig,
+		}},
+	}
+	if err := prep.FinalizeSignOutputs(); err != nil {
+		t.Fatalf("FinalizeSignOutputs on fresh dest failed: %v", err)
+	}
+	written, err := os.ReadFile(destSig)
+	if err != nil || !strings.Contains(string(written), "BEGIN SSH SIGNATURE") {
+		t.Fatalf("unexpected written sig: (%q, %v)", string(written), err)
+	}
+	// Second write to existing destSig MUST fail closed via O_EXCL!
+	if err := prep.FinalizeSignOutputs(); err == nil || !errors.Is(err, os.ErrExist) {
+		t.Fatalf("expected FinalizeSignOutputs to fail with os.ErrExist on existing file, got %v", err)
 	}
 }

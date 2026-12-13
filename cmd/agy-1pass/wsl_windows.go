@@ -5,12 +5,16 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
 type stagedSigCopy struct {
@@ -41,8 +45,19 @@ func (p *wslSignPrep) FinalizeSignOutputs() error {
 		if err != nil {
 			return fmt.Errorf("read staged signature %q: %w", srcSig, err)
 		}
-		if err := os.WriteFile(item.destSigPath, sigBytes, 0o644); err != nil {
-			return fmt.Errorf("copy signature back to WSL path %q: %w", item.destSigPath, err)
+		// SECURITY: Use O_CREATE|O_EXCL with 0600 so we never overwrite an existing file
+		// or follow a pre-planted symlink at destSigPath.
+		f, err := os.OpenFile(item.destSigPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			return fmt.Errorf("create signature file at WSL path %q: %w", item.destSigPath, err)
+		}
+		_, writeErr := f.Write(sigBytes)
+		closeErr := f.Close()
+		if writeErr != nil {
+			return fmt.Errorf("write signature to WSL path %q: %w", item.destSigPath, writeErr)
+		}
+		if closeErr != nil {
+			return fmt.Errorf("close signature at WSL path %q: %w", item.destSigPath, closeErr)
 		}
 	}
 	return nil
@@ -67,6 +82,7 @@ type sshKeygenPathArg struct {
 	flagPrefix string // "", "-f", "-s", "-r" when attached form like "-f/tmp/key"
 	path       string
 	isPayload  bool
+	isKeyFile  bool // true for -f <path> / -f<path>
 }
 
 // findSSHKeygenPathArgs locates every file-path argument in `ssh-keygen -Y ...`:
@@ -86,7 +102,13 @@ func findSSHKeygenPathArgs(args []string) []sshKeygenPathArg {
 			continue
 		}
 		switch a {
-		case "-f", "-s", "-r":
+		case "-f":
+			if i+1 < len(args) {
+				out = append(out, sshKeygenPathArg{argIndex: i + 1, path: args[i+1], isKeyFile: true})
+				i++
+			}
+			continue
+		case "-s", "-r":
 			if i+1 < len(args) {
 				out = append(out, sshKeygenPathArg{argIndex: i + 1, path: args[i+1]})
 				i++
@@ -98,7 +120,7 @@ func findSSHKeygenPathArgs(args []string) []sshKeygenPathArg {
 			continue
 		}
 		if strings.HasPrefix(a, "-f") && len(a) > 2 {
-			out = append(out, sshKeygenPathArg{argIndex: i, flagPrefix: "-f", path: a[2:]})
+			out = append(out, sshKeygenPathArg{argIndex: i, flagPrefix: "-f", path: a[2:], isKeyFile: true})
 			continue
 		}
 		if strings.HasPrefix(a, "-s") && len(a) > 2 {
@@ -181,10 +203,72 @@ func defaultRunWslPath(ctx context.Context, posixPath string) (string, error) {
 	return out, nil
 }
 
+// applyUserOnlyNTFSDACL sets an explicit, inheritance-protected NTFS DACL on dir
+// granting Generic All strictly to the current Windows user's SID (D:P(A;OICI;GA;;;<sid>)).
+func applyUserOnlyNTFSDACL(dir string) error {
+	tok := windows.GetCurrentProcessToken()
+	user, err := tok.GetTokenUser()
+	if err != nil {
+		return fmt.Errorf("query current Windows user SID: %w", err)
+	}
+	if user == nil || user.User.Sid == nil {
+		return errors.New("current Windows token returned empty user SID")
+	}
+	sid := user.User.Sid.String()
+	if sid == "" {
+		return errors.New("failed to format current Windows user SID")
+	}
+	sddl := fmt.Sprintf("D:P(A;OICI;GA;;;%s)", sid)
+	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		return fmt.Errorf("parse user-only NTFS SDDL %q: %w", sddl, err)
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil || dacl == nil {
+		return fmt.Errorf("extract DACL from user-only SDDL: %w", err)
+	}
+	if err := windows.SetNamedSecurityInfo(
+		dir,
+		windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+		nil,
+		nil,
+		dacl,
+		nil,
+	); err != nil {
+		return fmt.Errorf("apply user-only NTFS DACL on %q: %w", dir, err)
+	}
+	return nil
+}
+
+// rejectPrivateKeyFile fails closed if path exists and contains private key material
+// so agy-1pass never stages or signs with a local private key file instead of 1Password.
+func rejectPrivateKeyFile(displayPath, fsPath string) error {
+	f, err := os.Open(fsPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return nil
+	}
+	defer f.Close()
+	buf, err := io.ReadAll(io.LimitReader(f, 64*1024))
+	if err != nil {
+		return nil
+	}
+	if bytes.Contains(bytes.ToUpper(buf), []byte("PRIVATE KEY")) {
+		return fmt.Errorf(
+			"refusing private key file %q passed to -f: agy-1pass signs using public-key files or Git `key::...` references backed by 1Password, never local private key files",
+			displayPath,
+		)
+	}
+	return nil
+}
+
 // prepareGitSignArgsForHost translates WSL POSIX paths on Windows for ssh-keygen.exe /
-// op-ssh-sign.exe and transparently stages UNC (\\wsl.localhost\...) files into a 0700
-// local Windows temp directory (copying .sig outputs back on -Y sign) so Windows OpenSSH
-// never hits 9P UNC ACL warnings or file-locking errors.
+// op-ssh-sign.exe, rejects any private key file passed to `-f` in `-Y sign`, and
+// transparently stages UNC (\\wsl.localhost\...) files into a current-user-SID-only
+// NTFS-ACL-protected temp directory (copying .sig outputs back exclusively on -Y sign).
 func prepareGitSignArgsForHost(ctx context.Context, signArgs []string, isSign bool, deps cliDeps) (*wslSignPrep, error) {
 	prep := &wslSignPrep{
 		args: append([]string(nil), signArgs...),
@@ -208,12 +292,23 @@ func prepareGitSignArgsForHost(ctx context.Context, signArgs []string, isSign bo
 
 	for _, loc := range locs {
 		if !isPOSIXWSLPath(loc.path) {
+			// Guard native Windows `-f` files against private keys too.
+			if isSign && loc.isKeyFile {
+				if err := rejectPrivateKeyFile(loc.path, loc.path); err != nil {
+					return nil, err
+				}
+			}
 			continue
 		}
 		prep.hasWSLPaths = true
 		winPath, err := translateWSLPath(ctx, loc.path, getenv, deps.runWslPath)
 		if err != nil {
 			return nil, err
+		}
+		if isSign && loc.isKeyFile {
+			if err := rejectPrivateKeyFile(loc.path, winPath); err != nil {
+				return nil, err
+			}
 		}
 		translatedList = append(translatedList, translatedArg{loc: loc, translated: winPath})
 		if strings.HasPrefix(winPath, `\\`) {
@@ -230,7 +325,10 @@ func prepareGitSignArgsForHost(ctx context.Context, signArgs []string, isSign bo
 		if err != nil {
 			return nil, fmt.Errorf("create Windows WSL staging dir: %w", err)
 		}
-		_ = os.Chmod(stageDir, 0o700)
+		if err := applyUserOnlyNTFSDACL(stageDir); err != nil {
+			_ = os.RemoveAll(stageDir)
+			return nil, err
+		}
 		prep.stageDir = stageDir
 	}
 
@@ -239,6 +337,14 @@ func prepareGitSignArgsForHost(ctx context.Context, signArgs []string, isSign bo
 		if prep.stageDir != "" && strings.HasPrefix(item.translated, `\\`) {
 			data, readErr := os.ReadFile(item.translated)
 			if readErr == nil {
+				// Re-check before writing to stageDir (defense in depth).
+				if isSign && item.loc.isKeyFile && bytes.Contains(bytes.ToUpper(data), []byte("PRIVATE KEY")) {
+					prep.Cleanup()
+					return nil, fmt.Errorf(
+						"refusing private key file %q passed to -f: agy-1pass signs using public-key files or Git `key::...` references backed by 1Password, never local private key files",
+						item.loc.path,
+					)
+				}
 				base := filepath.Base(item.translated)
 				if base == "" || base == "." || base == `\` {
 					base = "file"
