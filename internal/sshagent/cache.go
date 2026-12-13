@@ -25,7 +25,7 @@ const (
 	// EnvSSHCacheTTL optionally overrides DefaultCacheTTL with a Go duration string
 	// (e.g., "12h", "30m", or "0" to disable soft TTL expiration).
 	EnvSSHCacheTTL = "AGY_1PASS_SSH_CACHE_TTL"
-	// DefaultCacheTTL is the default soft TTL after which git-ssh / -Y sign
+	// DefaultCacheTTL is the default soft TTL after which ssh exec / scp / sftp / ssh run / -Y sign
 	// proactively refreshes ssh-pubkey-cache.json.
 	DefaultCacheTTL = 24 * time.Hour
 )

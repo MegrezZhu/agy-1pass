@@ -602,7 +602,7 @@ func printGitSSHSetupSnippet(w io.Writer, entries []sshagent.CacheEntry) {
 		signingKeyHint = "key::" + entries[0].PublicKey
 	}
 	fmt.Fprintf(w, "\n  Ready-to-paste repo-local Git config (your ~/.gitconfig was NOT modified):\n")
-	fmt.Fprintf(w, "    git config core.sshCommand \"agy-1pass git-ssh\"\n")
+	fmt.Fprintf(w, "    git config core.sshCommand \"agy-1pass ssh exec\"\n")
 	fmt.Fprintf(w, "    git config gpg.format ssh\n")
 	fmt.Fprintf(w, "    git config gpg.ssh.program %q\n", exeHint)
 	fmt.Fprintf(w, "    git config user.signingkey %q\n", signingKeyHint)

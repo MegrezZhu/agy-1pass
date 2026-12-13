@@ -170,7 +170,7 @@ func TestCLI_Init_DesktopFlowWithPickersHostRuleAndSSHRefresh(t *testing.T) {
 	if err != nil || len(cache.Entries) != 1 || cache.Entries[0].Fingerprint != fp {
 		t.Fatalf("unexpected ssh cache: cache=%+v err=%v", cache, err)
 	}
-	if !strings.Contains(stdout.String(), "git config core.sshCommand") || strings.Contains(stdout.String(), "PRIVATE KEY") {
+	if !strings.Contains(stdout.String(), `git config core.sshCommand "agy-1pass ssh exec"`) || strings.Contains(stdout.String(), "PRIVATE KEY") {
 		t.Fatalf("expected git config snippet without private key in stdout:\n%s", stdout.String())
 	}
 }

@@ -1,6 +1,6 @@
-# Git SSH Push & Commit Signing (`agy-1pass`)
+# SSH Servers, SCP/SFTP & Git Commit Signing (`agy-1pass`)
 
-`agy-1pass` lets you push to Git remotes over SSH and create SSH-signed commits using `SSH Key` items stored in 1Password — working seamlessly on Windows, macOS, Linux, and WSL both at your desk (`desktop` mode) and over unattended remote/headless sessions (`service-account` mode) with **zero private keys written to disk**.
+`agy-1pass` lets you connect to remote servers (`ssh exec`), transfer files (`scp`, `sftp`), wrap SSH-based tools (`ssh run` for `rsync`, `ansible`, etc.), push to Git remotes over SSH, and create SSH-signed commits using `SSH Key` items stored in 1Password — working seamlessly on Windows, macOS, Linux, and WSL both at your desk (`desktop` mode) and over unattended remote/headless sessions (`service-account` mode) with **zero private keys written to disk**.
 
 ## How It Works
 
@@ -8,25 +8,25 @@
    - Stored alongside `policy.json` (`0600`, UTF-8 without BOM, ignored by `.gitignore`) — never inside a Git repository.
    - `agy-1pass ssh refresh` queries allowlisted vaults (respecting `--workspace`), fetches `SSH Key` items in one batch call per vault, and records **only public metadata**: `publicKey`, SHA-256 `fingerprint`, `vaultId`, `vaultTitle`, `itemId`, `itemTitle`, `opRef`, and `updatedAt`.
    - Uses the locale-independent `private_key` field ID (`op://<vaultId>/<itemId>/private_key?ssh-format=openssh`) so non-English 1Password locales work reliably.
-   - **Soft 24h TTL (`AGY_1PASS_SSH_CACHE_TTL`)**: Warm caches (`< 24h`) make **0** 1Password discovery calls on happy-path `git-ssh` (override with a Go duration such as `12h`, or `"0"` to disable soft TTL). Cache age, stale status, and cached key titles are visible in both `agy-1pass ssh list` and the read-only `setup_status` MCP tool/card.
-   - **Pre-flight `-Y sign` cache-miss refresh**: Before launching `ssh-keygen`, `agy-1pass -Y sign -f <pubkey>` checks whether the signing key is present in a warm cache; on miss or staleness, it auto-refreshes once so newly added or renamed signing keys succeed on the very first commit.
-   - **Sad-path `git-ssh` auto-refresh & single retry**: If `ssh` exits with code `255` and `stderr` reports `Permission denied (publickey)` or `Too many authentication failures` (and the cache was not already refreshed during this run), `agy-1pass git-ssh` refreshes the cache once from 1Password and retries `ssh` **at most once** — and *only* if the refreshed key fingerprint set actually changed.
+   - **Soft 24h TTL (`AGY_1PASS_SSH_CACHE_TTL`)**: Warm caches (`< 24h`) make **0** 1Password discovery calls on happy-path `ssh exec` / `scp` / `sftp` (override with a Go duration such as `12h`, or `"0"` to disable soft TTL). Cache age, stale status, and cached key titles are visible in both `agy-1pass ssh list` and the read-only `setup_status` MCP tool/card.
+   - **Pre-flight `-Y sign` cache-miss refresh**: Before launching `ssh-keygen`, `agy-1pass -Y sign -f <pubkey>` (or `agy-1pass ssh sign -Y sign -f <pubkey>`) checks whether the signing key is present in a warm cache; on miss or staleness, it auto-refreshes once so newly added or renamed signing keys succeed on the very first commit.
+   - **Sad-path auto-refresh & single retry (`ssh exec`, `scp`, `sftp`)**: If `ssh`, `scp`, or `sftp` fails with `Permission denied (publickey)` or `Too many authentication failures` (and the cache was not already refreshed during this run), `agy-1pass` refreshes the cache once from 1Password and retries **at most once** — and *only* if the refreshed key fingerprint set actually changed.
 2. **Ephemeral per-invocation lazy SSH agent (no persistent daemon)**:
-   - Each `git push` (`agy-1pass git-ssh`) or signed `git commit` (`agy-1pass -Y sign` / `agy-1pass git-sign -Y sign`) starts a short-lived, strictly read-only SSH agent (`Add`, `Remove`, `RemoveAll`, `Lock`, `Unlock`, `Extension` all return read-only errors) and tears it down immediately when Git exits:
+   - Each `agy-1pass ssh exec`, `agy-1pass scp`, `agy-1pass sftp`, `agy-1pass ssh run`, or signed `git commit` (`agy-1pass -Y sign` / `agy-1pass ssh sign -Y sign`) starts a short-lived, strictly read-only SSH agent (`Add`, `Remove`, `RemoveAll`, `Lock`, `Unlock`, `Extension` all return read-only errors) and tears it down immediately when the command exits:
      - **Windows**: Named Pipe (`\\.\pipe\agy-1pass-ssh-<rand>`) protected with an SDDL DACL granting access **only to the current user's SID**.
      - **macOS / Linux**: Temporary directory (`0700`) containing `agent.sock` (`0600`), removed cleanly on exit.
    - **Zero API calls on `List` & `-Y verify`**: `List` serves cached public keys filtered by the effective policy (and any `sshHostKeys` filter); non-signing `-Y verify`, `-Y find-principals`, and `-Y check-novalidate` forward straight to native `ssh-keygen` without starting an agent or contacting 1Password.
    - **1 lazy API call on `Sign` / `SignWithFlags`**: Resolves **only the single requested private key** from 1Password, verifies the derived public key matches the requested public key byte-for-byte (failing closed if rotated/swapped), signs in memory (Ed25519, RSA SHA-256, RSA SHA-512), and immediately wipes PEM bytes from memory. If a cached `opRef` fails to resolve, the agent auto-refreshes once and retries if `opRef` changed.
-   - **Child env isolation**: `OP_SERVICE_ACCOUNT_TOKEN` is stripped from child `ssh` and `ssh-keygen` environments.
+   - **Child env isolation**: `OP_SERVICE_ACCOUNT_TOKEN`, `OP_CONNECT_*`, and `OP_SESSION_*` are stripped from child `ssh`, `scp`, `sftp`, `ssh-keygen`, and `ssh run` environments.
 
 ## Seamless `authMode` Switching
 
-You only need to configure Git once — `agy-1pass` inspects your active authentication backend automatically:
+You only need to configure SSH and Git once — `agy-1pass` inspects your active authentication backend automatically:
 
-| Effective Auth Backend | `agy-1pass git-ssh` Behavior | `agy-1pass -Y ...` / `git-sign` Behavior |
+| Effective Auth Backend | `ssh exec` / `scp` / `sftp` / `ssh run` Behavior | `agy-1pass -Y ...` / `ssh sign` Behavior |
 | :--- | :--- | :--- |
-| **`desktop`** | Forwards directly to native `ssh` without overriding `IdentityAgent` (preserving 1Password Desktop's SSH Agent + Windows Hello / Touch ID). | Delegates directly to `op-ssh-sign` (or prefers `op-ssh-sign-wsl.exe` when WSL POSIX paths are detected on Windows). |
-| **`service-account`** | Starts the ephemeral lazy SSH agent (honoring `sshHostKeys` if configured), passes `-o IdentityAgent=<pipe-or-sock>` and `SSH_AUTH_SOCK`, auto-refreshes/retries once on key-set change, and tears down on exit. | Pre-refreshes cache if `-f <pubkey>` is missing/stale, starts the ephemeral lazy SSH agent for `-Y sign`; forwards `-Y verify` / `-Y find-principals` / `-Y check-novalidate` straight to native `ssh-keygen` (0 API calls). |
+| **`desktop`** | Forwards directly to native `ssh`, `scp`, `sftp`, or `<cmd>` without overriding `IdentityAgent` / `SSH_AUTH_SOCK` (preserving 1Password Desktop's SSH Agent + Windows Hello / Touch ID). | Delegates directly to `op-ssh-sign` (or prefers `op-ssh-sign-wsl.exe` when WSL POSIX paths are detected on Windows). |
+| **`service-account`** | Starts the ephemeral lazy SSH agent (honoring `sshHostKeys` if configured), passes `-o IdentityAgent=<pipe-or-sock>` (for `ssh`/`scp`/`sftp`) and `SSH_AUTH_SOCK`, auto-refreshes/retries once on key-set change, and tears down on exit. | Pre-refreshes cache if `-f <pubkey>` is missing/stale, starts the ephemeral lazy SSH agent for `-Y sign`; forwards `-Y verify` / `-Y find-principals` / `-Y check-novalidate` straight to native `ssh-keygen` (0 API calls). |
 
 Switch modes anytime without touching `.git/config` or deleting your stored Service Account token:
 
@@ -36,7 +36,26 @@ agy-1pass policy set-auth-mode auto              # prefer Service Account when c
 agy-1pass policy set-auth-mode service-account   # strictly headless Service Account
 ```
 
-## Step-by-Step Setup
+## Remote Servers, SCP, SFTP & Custom SSH Tools (`ssh run`)
+
+Always prefer `agy-1pass` wrappers over bare `ssh`, `scp`, or `sftp` so authentication follows your active `authMode`:
+
+```bash
+# Run remote commands or start an interactive SSH session
+agy-1pass ssh exec ubuntu "whoami && uptime"
+agy-1pass ssh exec -o BatchMode=yes nas "uname -a"
+
+# Copy files with SCP or use SFTP
+agy-1pass scp ./file.txt ubuntu:/tmp/
+agy-1pass scp -r ./build ubuntu:/srv/app/
+agy-1pass sftp ubuntu
+
+# Run rsync, ansible-playbook, or any tool that honors SSH_AUTH_SOCK (no shell wrapper)
+agy-1pass ssh run --host ubuntu -- rsync -avz ./dist/ ubuntu:/srv/app/
+agy-1pass ssh run --host prod.example.com -- ansible-playbook site.yml
+```
+
+## Step-by-Step Git Setup
 
 1. **Allowlist the vault containing your `SSH Key` item** (use `--workspace <dir>` for per-repo isolation, or omit for global):
    ```bash
@@ -59,7 +78,7 @@ agy-1pass policy set-auth-mode service-account   # strictly headless Service Acc
 
    **Windows (PowerShell):**
    ```powershell
-   git config core.sshCommand "agy-1pass git-ssh"
+   git config core.sshCommand "agy-1pass ssh exec"
    git config gpg.format ssh
    git config gpg.ssh.program "C:/Users/<you>/go/bin/agy-1pass.exe"
    git config user.signingkey "key::ssh-ed25519 AAAA..."
@@ -68,7 +87,7 @@ agy-1pass policy set-auth-mode service-account   # strictly headless Service Acc
 
    **macOS / Linux:**
    ```bash
-   git config core.sshCommand "agy-1pass git-ssh"
+   git config core.sshCommand "agy-1pass ssh exec"
    git config gpg.format ssh
    git config gpg.ssh.program "$(which agy-1pass)"
    git config user.signingkey "key::ssh-ed25519 AAAA..."
@@ -78,7 +97,7 @@ agy-1pass policy set-auth-mode service-account   # strictly headless Service Acc
 5. **Verify SSH auth, signed commit, and push**:
    ```bash
    # Test GitHub SSH auth (non-interactive; exit 1 with "Hi <user>! You've successfully authenticated" = success)
-   agy-1pass git-ssh -o BatchMode=yes -T git@github.com
+   agy-1pass ssh exec -o BatchMode=yes -T git@github.com
 
    # Create a signed commit and verify signature locally
    git commit -m "Test signed commit"
@@ -98,7 +117,7 @@ On Windows + WSL, **reusing the Windows `agy-1pass.exe` binary directly from WSL
 Configure Git inside WSL:
 
 ```bash
-git config core.sshCommand "/mnt/c/Users/<you>/go/bin/agy-1pass.exe git-ssh"
+git config core.sshCommand "/mnt/c/Users/<you>/go/bin/agy-1pass.exe ssh exec"
 git config gpg.format ssh
 git config gpg.ssh.program "/mnt/c/Users/<you>/go/bin/agy-1pass.exe"
 git config user.signingkey "key::ssh-ed25519 AAAA..."
@@ -107,11 +126,12 @@ git config commit.gpgsign true
 
 ## Multi-Key & Host-to-Key Scoping (`sshHostKeys` & `~/.ssh/config`)
 
-When multiple SSH keys exist across allowlisted vaults, you can pin a specific key per SSH host directly in your out-of-workspace `policy.json` using **`sshHostKeys`** — preventing `agy-1pass git-ssh` from offering unrelated keys (and avoiding `Too many authentication failures`):
+When multiple SSH keys exist across allowlisted vaults, you can pin a specific key per SSH host directly in your out-of-workspace `policy.json` using **`sshHostKeys`** — preventing `agy-1pass ssh exec`, `scp`, `sftp`, and `ssh run --host <h>` from offering unrelated keys (and avoiding `Too many authentication failures`):
 
 ```bash
-# Map github.com to a specific 1Password SSH key (by ItemTitle, ItemID, or SHA-256 fingerprint)
+# Map a host to a specific 1Password SSH key (by ItemTitle, ItemID, or SHA-256 fingerprint)
 agy-1pass policy --workspace /path/to/repo set-ssh-host github.com "GitHub"
+agy-1pass policy set-ssh-host ubuntu "Homelab Key"
 
 # Strict single-level wildcard domains are also supported (never * or *.com)
 agy-1pass policy set-ssh-host "*.corp.example.com" "Work SSH Key"
@@ -144,4 +164,4 @@ OpenSSH matches the `.pub` file against the key advertised by `agy-1pass`'s ephe
 - **Host key verification failed (`known_hosts`)**: Verify the remote host's SSH fingerprint out of band and add it to `~/.ssh/known_hosts` (never disable `StrictHostKeyChecking`).
 - **`no 1Password vaults are allowlisted in policy.json`**: Allowlist the vault containing your SSH key via `agy-1pass policy --workspace <dir> allow-vault "<vault>"` (or omit `--workspace` for global), then run `agy-1pass ssh refresh`.
 - **Passphrase-protected SSH keys in Service Account mode**: Headless Service Account mode cannot prompt interactively for a key passphrase; use an unencrypted 1Password SSH Key item (1Password already encrypts it at rest in your vault) or switch to `desktop` mode.
-- **Rotated or newly added SSH keys**: `agy-1pass git-ssh` and `-Y sign` self-heal automatically on cache miss/auth failure; run `agy-1pass ssh refresh` anytime for an immediate manual refresh.
+- **Rotated or newly added SSH keys**: `agy-1pass ssh exec`, `scp`, `sftp`, and `-Y sign` self-heal automatically on cache miss/auth failure; run `agy-1pass ssh refresh` anytime for an immediate manual refresh.

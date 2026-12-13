@@ -49,6 +49,8 @@ type cliDeps struct {
 	environ           func() []string
 	execSubprocess    func(ctx context.Context, bin string, args []string, env []string, stdin io.Reader, stdout, stderr io.Writer) int
 	findSSHBin        func() (string, error)
+	findSCPBin        func() (string, error)
+	findSFTPBin       func() (string, error)
 	findKeygenBin     func() (string, error)
 	findOPSSHSign     func() (string, error)
 	findOPSSHSignWSL  func() (string, error)
@@ -112,18 +114,24 @@ func runWithDeps(args []string, stdin io.Reader, stdout, stderr io.Writer, deps 
 		return 0
 	}
 
-	// Passthrough Git SSH / Commit Signing entrypoints BEFORE extractGlobalFlags so
-	// native ssh and ssh-keygen flags (-Y, -f, -p, -o, etc.) are never swallowed.
-	if matched, pPath, wsDir, subcmd, subArgs, pErr := matchPassthroughSubcommand(args); matched {
-		if pErr != nil {
-			fmt.Fprintf(stderr, "agy-1pass %s error: %v\n", subcmd, pErr)
+	// Passthrough SSH / SCP / SFTP / Commit Signing entrypoints BEFORE extractGlobalFlags so
+	// native ssh, scp, sftp, ssh-keygen, and wrapped command flags are never swallowed.
+	if pm := matchPassthroughSubcommand(args); pm.matched {
+		if pm.err != nil {
+			fmt.Fprintf(stderr, "agy-1pass %s error: %v\n", pm.subcmd, pm.err)
 			return 2
 		}
-		switch subcmd {
-		case "git-ssh":
-			return runGitSSH(subArgs, pPath, wsDir, stdin, stdout, stderr, deps)
-		case "git-sign", "-Y":
-			return runGitSign(subArgs, pPath, wsDir, stdin, stdout, stderr, deps)
+		switch pm.subcmd {
+		case "ssh-exec":
+			return runSSHExec(pm.rest, pm.explicitPolicy, pm.workspaceDir, stdin, stdout, stderr, deps)
+		case "scp":
+			return runSCP(pm.rest, pm.explicitPolicy, pm.workspaceDir, stdin, stdout, stderr, deps)
+		case "sftp":
+			return runSFTP(pm.rest, pm.explicitPolicy, pm.workspaceDir, stdin, stdout, stderr, deps)
+		case "ssh-run":
+			return runSSHRun(pm.rest, pm.explicitPolicy, pm.workspaceDir, pm.hostOverride, stdin, stdout, stderr, deps)
+		case "ssh-sign", "-Y":
+			return runSSHSign(pm.rest, pm.explicitPolicy, pm.workspaceDir, stdin, stdout, stderr, deps)
 		}
 	}
 
@@ -1160,9 +1168,9 @@ Commands:
   hook                        Run Antigravity PreToolUse guardrail (reads stdin JSON, writes stdout JSON)
   auth <subcommand> [args]    Manage OS-keyring-encrypted 1Password Service Account token & auth status
   policy <subcommand> [args]  Inspect or update local default-deny policy.json
-  ssh <list|refresh>          Inspect or refresh cached SSH public keys from allowlisted vaults
-  git-ssh <ssh-args...>       Git core.sshCommand wrapper (ephemeral lazy SSH agent or Desktop passthrough)
-  git-sign -Y <args...>       Git gpg.ssh.program wrapper (also invoked directly as agy-1pass -Y ...)
+  ssh <subcommand> [args]     SSH commands: exec, run, sign, list, refresh (also agy-1pass -Y ...)
+  scp <scp-args...>           Run OpenSSH scp using agy-1pass ephemeral SSH agent or Desktop auth
+  sftp <sftp-args...>         Run OpenSSH sftp using agy-1pass ephemeral SSH agent or Desktop auth
   doctor                      Read-only environment, IPC library, and policy health check
   version                     Print version string
 

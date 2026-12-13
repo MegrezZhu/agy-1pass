@@ -14,7 +14,7 @@ A native **Google Antigravity** plugin and local Go credential broker that lets 
 | :--- | :--- |
 | **Official `1password-mcp`** (`agy-1pass_1password`) | Connects to 1Password Desktop for opaque Environment management (6 tools on Windows; 8 on macOS, Linux, and WSL including local `.env` FIFO mounts). |
 | **Secretless `agy-1pass` Broker** (`agy-1pass_broker`) | Local Go stdio MCP server with **zero raw-secret retrieval tools**: live read-only inline setup/status card (`setup_status`), wire-level `{{ALIAS}}` header injection (`authenticated_http`), in-memory subprocess injection (`run_with_secrets`), multi-encoding scrubbing, and out-of-workspace default-deny `policy.json`. |
-| **Ephemeral Git SSH Agent** (`agy-1pass git-ssh` / `-Y`) | Auto-discovers non-secret SSH public keys from allowlisted vaults and serves per-invocation lazy SSH signing for headless `git push` and signed `git commit` (seamless switching between Desktop and Service Account modes). |
+| **Ephemeral SSH Agent** (`ssh exec`, `scp`, `sftp`, `ssh run`, `-Y` / `ssh sign`) | Auto-discovers non-secret SSH public keys from allowlisted vaults and serves per-invocation lazy SSH signing for remote servers, file transfers, `rsync`/`ansible`, headless `git push`, and signed `git commit` (seamless switching between Desktop and Service Account modes). |
 | **`PreToolUse` Guardrail Hook** (`hooks.json`) | Pure-stdlib Go hook (~5–15 ms) blocking accidental `.env*`, private key, credential file, and `service-account.enc` reads, blocking `op read`/`--reveal`/`--no-masking`, and prompting on `op run`/`op inject`. |
 
 ## Quick Start
@@ -97,26 +97,33 @@ agy-1pass policy set-auth-mode auto            # Service Account > DesktopAuth (
 agy-1pass policy set-auth-mode desktop         # switch back to Windows Hello anytime without deleting token
 ```
 
-### Headless Git Push & SSH Commit Signing
+### Headless SSH Servers, SCP/SFTP & Git Commit Signing
 
-Sign commits and push over SSH using 1Password `SSH Key` items with zero private keys on disk and zero interactive prompts in Service Account mode:
+Connect to remote servers, transfer files, sign commits, and push over SSH using 1Password `SSH Key` items with zero private keys on disk and zero interactive prompts in Service Account mode:
 
 ```powershell
+# Remote servers, file transfer, and custom SSH tools (rsync/ansible)
+agy-1pass ssh exec ubuntu "whoami"
+agy-1pass scp ./file.txt ubuntu:/tmp/
+agy-1pass sftp ubuntu
+agy-1pass ssh run --host ubuntu -- rsync -avz ./dist/ ubuntu:/srv/app/
+
+# Git SSH push & commit signing
 agy-1pass policy allow-vault "<dev-vault-with-ssh-key>"
 agy-1pass ssh refresh
 agy-1pass ssh list
-git config core.sshCommand "agy-1pass git-ssh"
+git config core.sshCommand "agy-1pass ssh exec"
 git config gpg.format ssh
 git config gpg.ssh.program "C:/Users/<you>/go/bin/agy-1pass.exe"   # or $(which agy-1pass) on macOS/Linux
 git config user.signingkey "key::ssh-ed25519 AAAA..."              # copy public key from `agy-1pass ssh list`
 git config commit.gpgsign true
 ```
 
-The public-key cache self-heals automatically (24h soft TTL + auto-refresh on auth/signing misses), Windows `agy-1pass.exe -Y` natively translates WSL POSIX paths (`gpg.ssh.program "/mnt/c/.../agy-1pass.exe"`), and `agy-1pass policy set-ssh-host <host> <key>` pins keys per Git host — see [docs/ssh-git.md](docs/ssh-git.md).
+The public-key cache self-heals automatically (24h soft TTL + auto-refresh on auth/signing misses), Windows `agy-1pass.exe -Y` natively translates WSL POSIX paths (`gpg.ssh.program "/mnt/c/.../agy-1pass.exe"`), and `agy-1pass policy set-ssh-host <host> <key>` pins keys per SSH host — see [docs/ssh-git.md](docs/ssh-git.md).
 
 ## Guides & Reference
 
-- **[Git SSH Push & Commit Signing Guide](docs/ssh-git.md)** — Ephemeral lazy SSH agent architecture, `git config` setup, multi-key `~/.ssh/config`, `desktop` vs `service-account` switching, and GitHub troubleshooting.
+- **[SSH Servers, SCP/SFTP & Git Signing Guide](docs/ssh-git.md)** — Ephemeral lazy SSH agent architecture, `ssh exec`/`scp`/`sftp`/`ssh run`, `git config` setup, WSL usage, `set-ssh-host` & multi-key `~/.ssh/config`, `desktop` vs `service-account` switching, and troubleshooting.
 - **[Security Model, Auth Modes & Per-Workspace Policy](docs/security-and-policy.md)** — Out-of-workspace `policy.json` precedence, per-workspace `"workspaces"` scoping, MCP `roots` anti-spoofing, AES-256-GCM keyring storage, and honest threat-model boundaries.
 - **[CLI, MCP Tools & Maintainer Reference](docs/cli-reference.md)** — Complete `agy-1pass` CLI reference, all 8 broker MCP tools, `1password-mcp` tool matrix, manifest schema, and GitHub Actions CI/Release workflow guide.
 

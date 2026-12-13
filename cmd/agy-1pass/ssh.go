@@ -29,24 +29,36 @@ import (
 
 const maxSSHRetryStderrCaptureBytes = 64 * 1024
 
-// matchPassthroughSubcommand checks whether args invokes a passthrough Git/SSH subcommand
-// (`-Y ...`, `git-ssh ...`, or `git-sign ...`), parsing ONLY leading `--policy` / `--workspace`
-// flags before the passthrough arguments so `ssh` and `ssh-keygen` flags are NEVER swallowed.
-func matchPassthroughSubcommand(args []string) (matched bool, explicitPolicy, workspaceDir, subcmd string, rest []string, err error) {
+type passthroughMatch struct {
+	matched        bool
+	explicitPolicy string
+	workspaceDir   string
+	hostOverride   string
+	subcmd         string // "-Y", "ssh-exec", "ssh-sign", "ssh-run", "scp", "sftp"
+	rest           []string
+	err            error
+}
+
+// matchPassthroughSubcommand checks whether args invokes a passthrough SSH/SCP/SFTP/signing
+// command (`-Y ...`, `ssh exec ...`, `ssh sign ...`, `ssh run ...`, `scp ...`, `sftp ...`),
+// parsing ONLY leading agy-1pass flags before the passthrough arguments so native `ssh`,
+// `scp`, `sftp`, `ssh-keygen`, and arbitrary command flags are NEVER swallowed.
+func matchPassthroughSubcommand(args []string) passthroughMatch {
 	if len(args) == 0 {
-		return false, "", "", "", nil, nil
+		return passthroughMatch{}
 	}
 	// Fast path: Git invokes `gpg.ssh.program` directly as `agy-1pass -Y sign ...`.
 	if args[0] == "-Y" {
-		return true, "", "", "-Y", args, nil
+		return passthroughMatch{matched: true, subcmd: "-Y", rest: args}
 	}
 
-	// Consume only leading --policy / --workspace flags before the subcommand token.
+	var explicitPolicy, workspaceDir string
 	idx := 0
 	for idx < len(args) {
 		p, w, consumed, ok, parseErr := consumeOneGlobalFlag(args[idx:])
 		if parseErr != nil {
-			return false, "", "", "", nil, nil
+			// Let extractGlobalFlags report malformed global flags cleanly.
+			return passthroughMatch{}
 		}
 		if !ok {
 			break
@@ -60,42 +72,146 @@ func matchPassthroughSubcommand(args []string) (matched bool, explicitPolicy, wo
 		idx += consumed
 	}
 	if idx >= len(args) {
-		return false, "", "", "", nil, nil
+		return passthroughMatch{}
 	}
 
-	cmd := args[idx]
-	switch cmd {
+	switch args[idx] {
 	case "-Y":
-		return true, explicitPolicy, workspaceDir, "-Y", args[idx:], nil
-	case "git-ssh", "git-sign":
-		subArgs := args[idx+1:]
-		// Allow optional leading --policy / --workspace flags immediately after git-ssh/git-sign,
-		// stopping at `--` (consumed) or the first non-agy flag/argument.
-		j := 0
-		for j < len(subArgs) {
-			if subArgs[j] == "--" {
-				j++
-				break
-			}
-			p, w, consumed, ok, parseErr := consumeOneGlobalFlag(subArgs[j:])
+		return passthroughMatch{
+			matched:        true,
+			explicitPolicy: explicitPolicy,
+			workspaceDir:   workspaceDir,
+			subcmd:         "-Y",
+			rest:           args[idx:],
+		}
+
+	case "scp", "sftp":
+		cmd := args[idx]
+		p, w, _, rest, err := consumeLeadingPassthroughFlags(args[idx+1:], explicitPolicy, workspaceDir, false)
+		return passthroughMatch{
+			matched:        true,
+			explicitPolicy: p,
+			workspaceDir:   w,
+			subcmd:         cmd,
+			rest:           rest,
+			err:            err,
+		}
+
+	case "ssh":
+		// Peek past optional --policy / --workspace flags immediately after `ssh`
+		// so both `agy-1pass ssh --policy p exec ...` and `agy-1pass ssh exec --policy p ...` work.
+		j := idx + 1
+		sshPolicy := explicitPolicy
+		sshWorkspace := workspaceDir
+		for j < len(args) {
+			p, w, consumed, ok, parseErr := consumeOneGlobalFlag(args[j:])
 			if parseErr != nil {
-				return true, "", "", cmd, nil, parseErr
+				return passthroughMatch{}
 			}
 			if !ok {
 				break
 			}
 			if p != "" {
-				explicitPolicy = p
+				sshPolicy = p
 			}
 			if w != "" {
-				workspaceDir = w
+				sshWorkspace = w
 			}
 			j += consumed
 		}
-		return true, explicitPolicy, workspaceDir, cmd, subArgs[j:], nil
+		if j >= len(args) {
+			return passthroughMatch{}
+		}
+		switch args[j] {
+		case "exec":
+			p, w, _, rest, err := consumeLeadingPassthroughFlags(args[j+1:], sshPolicy, sshWorkspace, false)
+			return passthroughMatch{
+				matched:        true,
+				explicitPolicy: p,
+				workspaceDir:   w,
+				subcmd:         "ssh-exec",
+				rest:           rest,
+				err:            err,
+			}
+		case "sign":
+			p, w, _, rest, err := consumeLeadingPassthroughFlags(args[j+1:], sshPolicy, sshWorkspace, false)
+			return passthroughMatch{
+				matched:        true,
+				explicitPolicy: p,
+				workspaceDir:   w,
+				subcmd:         "ssh-sign",
+				rest:           rest,
+				err:            err,
+			}
+		case "run":
+			p, w, host, rest, err := consumeLeadingPassthroughFlags(args[j+1:], sshPolicy, sshWorkspace, true)
+			return passthroughMatch{
+				matched:        true,
+				explicitPolicy: p,
+				workspaceDir:   w,
+				hostOverride:   host,
+				subcmd:         "ssh-run",
+				rest:           rest,
+				err:            err,
+			}
+		default:
+			// Normal subcommands (`ssh list`, `ssh refresh`, `ssh help`) use standard dispatch.
+			return passthroughMatch{}
+		}
+
 	default:
-		return false, "", "", "", nil, nil
+		return passthroughMatch{}
 	}
+}
+
+func consumeLeadingPassthroughFlags(
+	subArgs []string,
+	explicitPolicy, workspaceDir string,
+	allowHostFlag bool,
+) (outPolicy, outWorkspace, outHost string, rest []string, err error) {
+	outPolicy = explicitPolicy
+	outWorkspace = workspaceDir
+	j := 0
+	for j < len(subArgs) {
+		if subArgs[j] == "--" {
+			j++
+			break
+		}
+		if allowHostFlag {
+			if subArgs[j] == "--host" {
+				if j+1 >= len(subArgs) || strings.TrimSpace(subArgs[j+1]) == "" {
+					return "", "", "", nil, errors.New("--host requires a hostname argument")
+				}
+				outHost = strings.TrimSpace(subArgs[j+1])
+				j += 2
+				continue
+			}
+			if strings.HasPrefix(subArgs[j], "--host=") {
+				val := strings.TrimSpace(strings.TrimPrefix(subArgs[j], "--host="))
+				if val == "" {
+					return "", "", "", nil, errors.New("--host requires a non-empty hostname")
+				}
+				outHost = val
+				j++
+				continue
+			}
+		}
+		p, w, consumed, ok, parseErr := consumeOneGlobalFlag(subArgs[j:])
+		if parseErr != nil {
+			return "", "", "", nil, parseErr
+		}
+		if !ok {
+			break
+		}
+		if p != "" {
+			outPolicy = p
+		}
+		if w != "" {
+			outWorkspace = w
+		}
+		j += consumed
+	}
+	return outPolicy, outWorkspace, outHost, subArgs[j:], nil
 }
 
 func consumeOneGlobalFlag(args []string) (explicitPolicy, workspaceDir string, consumed int, ok bool, err error) {
@@ -188,7 +304,7 @@ func effectivePolicyForDir(pol *policy.Policy, workspaceDir string) (*policy.Pol
 func runSSH(args []string, explicitPolicy, workspaceDir string, stdout, stderr io.Writer, deps cliDeps) error {
 	if len(args) == 0 {
 		printSSHUsage(stderr)
-		return errors.New("missing ssh subcommand (expected list or refresh)")
+		return errors.New("missing ssh subcommand (expected exec, run, sign, list, or refresh)")
 	}
 
 	policyPath, _ := policy.ResolvePolicyPath(explicitPolicy)
@@ -232,7 +348,7 @@ func runSSH(args []string, explicitPolicy, workspaceDir string, stdout, stderr i
 			ageText = sshagent.FormatAge(info.Age)
 		}
 		if info.Stale {
-			fmt.Fprintf(stdout, "SSH public-key cache: %d key(s), updated %s (stale — will auto-refresh on next git push/commit or run `agy-1pass ssh refresh`)\n", len(info.Entries), ageText)
+			fmt.Fprintf(stdout, "SSH public-key cache: %d key(s), updated %s (stale — will auto-refresh on next SSH/Git operation or run `agy-1pass ssh refresh`)\n", len(info.Entries), ageText)
 		} else {
 			fmt.Fprintf(stdout, "SSH public-key cache: %d key(s), updated %s\n", len(info.Entries), ageText)
 		}
@@ -281,11 +397,51 @@ func runSSH(args []string, explicitPolicy, workspaceDir string, stdout, stderr i
 	}
 }
 
-func runGitSSH(sshArgs []string, explicitPolicy, workspaceDir string, stdin io.Reader, stdout, stderr io.Writer, deps cliDeps) int {
+func runSSHExec(sshArgs []string, explicitPolicy, workspaceDir string, stdin io.Reader, stdout, stderr io.Writer, deps cliDeps) int {
+	findSSH := deps.findSSHBin
+	if findSSH == nil {
+		findSSH = findSSHBinary
+	}
+	return runOpenSSHClient("ssh exec", sshArgs, explicitPolicy, workspaceDir, findSSH, extractSSHTargetHost, func(code int) bool {
+		return code == 255
+	}, stdin, stdout, stderr, deps)
+}
+
+func runSCP(scpArgs []string, explicitPolicy, workspaceDir string, stdin io.Reader, stdout, stderr io.Writer, deps cliDeps) int {
+	findSCP := deps.findSCPBin
+	if findSCP == nil {
+		findSCP = findSCPBinary
+	}
+	return runOpenSSHClient("scp", scpArgs, explicitPolicy, workspaceDir, findSCP, extractSCPTargetHost, func(code int) bool {
+		return code == 1 || code == 255
+	}, stdin, stdout, stderr, deps)
+}
+
+func runSFTP(sftpArgs []string, explicitPolicy, workspaceDir string, stdin io.Reader, stdout, stderr io.Writer, deps cliDeps) int {
+	findSFTP := deps.findSFTPBin
+	if findSFTP == nil {
+		findSFTP = findSFTPBinary
+	}
+	return runOpenSSHClient("sftp", sftpArgs, explicitPolicy, workspaceDir, findSFTP, extractSFTPTargetHost, func(code int) bool {
+		return code == 1 || code == 255
+	}, stdin, stdout, stderr, deps)
+}
+
+func runOpenSSHClient(
+	label string,
+	clientArgs []string,
+	explicitPolicy, workspaceDir string,
+	findBin func() (string, error),
+	extractHost func([]string) string,
+	isRetryableExitCode func(int) bool,
+	stdin io.Reader,
+	stdout, stderr io.Writer,
+	deps cliDeps,
+) int {
 	policyPath, _ := policy.ResolvePolicyPath(explicitPolicy)
 	pol, err := policy.LoadPolicy(policyPath)
 	if err != nil {
-		fmt.Fprintf(stderr, "agy-1pass git-ssh error: failed to load policy %q (fail-closed): %v\n", policyPath, err)
+		fmt.Fprintf(stderr, "agy-1pass %s error: failed to load policy %q (fail-closed): %v\n", label, policyPath, err)
 		return 1
 	}
 
@@ -295,13 +451,9 @@ func runGitSSH(sshArgs []string, explicitPolicy, workspaceDir string, stdin io.R
 	}
 	authStatus := opclient.InspectAuthStatus(pol, tokenstore.New(policyPath, deps.keyring).Exists(), getenv)
 
-	findSSH := deps.findSSHBin
-	if findSSH == nil {
-		findSSH = findSSHBinary
-	}
-	sshBin, err := findSSH()
+	binPath, err := findBin()
 	if err != nil {
-		fmt.Fprintf(stderr, "agy-1pass git-ssh error: %v\n", err)
+		fmt.Fprintf(stderr, "agy-1pass %s error: %v\n", label, err)
 		return 1
 	}
 
@@ -321,23 +473,23 @@ func runGitSSH(sshArgs []string, explicitPolicy, workspaceDir string, stdin io.R
 	case "desktop":
 		// Preserve 1Password Desktop SSH Agent + Windows Hello without overriding IdentityAgent.
 		childEnv := buildSanitizedChildEnv(environFn(), nil)
-		return execFn(ctx, sshBin, sshArgs, childEnv, stdin, stdout, stderr)
+		return execFn(ctx, binPath, clientArgs, childEnv, stdin, stdout, stderr)
 
 	case "service-account":
 		effPol, _, err := effectivePolicyForDir(pol, workspaceDir)
 		if err != nil {
-			fmt.Fprintf(stderr, "agy-1pass git-ssh error: %v\n", err)
+			fmt.Fprintf(stderr, "agy-1pass %s error: %v\n", label, err)
 			return 1
 		}
 		if len(effPol.AllowedVaults) == 0 {
-			fmt.Fprintf(stderr, "agy-1pass git-ssh error: %v: run `agy-1pass policy allow-vault \"<vault>\"` (or `--workspace <dir>`)\n", sshagent.ErrNoAllowedVaults)
+			fmt.Fprintf(stderr, "agy-1pass %s error: %v: run `agy-1pass policy allow-vault \"<vault>\"` (or `--workspace <dir>`)\n", label, sshagent.ErrNoAllowedVaults)
 			return 1
 		}
 
 		cachePath := sshagent.CachePath(policyPath)
 		client := makeOpClient(policyPath, deps)
 
-		targetHost := extractSSHTargetHost(sshArgs)
+		targetHost := extractHost(clientArgs)
 		keyFilter, _ := effPol.ResolveSSHHostKey(targetHost)
 
 		// Soft TTL check: 0 1Password discovery calls on warm happy path!
@@ -351,7 +503,7 @@ func runGitSSH(sshArgs []string, explicitPolicy, workspaceDir string, stdin io.R
 			refreshed, rErr := sshagent.RefreshCache(rCtx, cachePath, client, effPol)
 			rCancel()
 			if rErr != nil {
-				fmt.Fprintf(stderr, "agy-1pass git-ssh error: refresh SSH public-key cache: %v\n", rErr)
+				fmt.Fprintf(stderr, "agy-1pass %s error: refresh SSH public-key cache: %v\n", label, rErr)
 				return 1
 			}
 			refreshedThisRun = true
@@ -368,34 +520,34 @@ func runGitSSH(sshArgs []string, explicitPolicy, workspaceDir string, stdin io.R
 				AlreadyRefreshed: alreadyRefreshed,
 			})
 			if err != nil {
-				fmt.Fprintf(stderr, "agy-1pass git-ssh error: %v\n", err)
+				fmt.Fprintf(stderr, "agy-1pass %s error: %v\n", label, err)
 				return 1
 			}
 			srv, err := sshagent.StartServer(ag)
 			if err != nil {
-				fmt.Fprintf(stderr, "agy-1pass git-ssh error: start ephemeral SSH agent: %v\n", err)
+				fmt.Fprintf(stderr, "agy-1pass %s error: start ephemeral SSH agent: %v\n", label, err)
 				return 1
 			}
 			defer func() { _ = srv.Close() }()
 
-			fullArgs := make([]string, 0, len(sshArgs)+2)
+			fullArgs := make([]string, 0, len(clientArgs)+2)
 			fullArgs = append(fullArgs, "-o", "IdentityAgent="+srv.IdentityAgentArg)
-			fullArgs = append(fullArgs, sshArgs...)
+			fullArgs = append(fullArgs, clientArgs...)
 
 			childEnv := buildSanitizedChildEnv(environFn(), map[string]string{
 				"SSH_AUTH_SOCK": srv.PipePath,
 			})
-			return execFn(ctx, sshBin, fullArgs, childEnv, stdin, stdout, errWriter)
+			return execFn(ctx, binPath, fullArgs, childEnv, stdin, stdout, errWriter)
 		}
 
 		stderrCapture := newBoundedBuffer(maxSSHRetryStderrCaptureBytes)
 		teeStderr := io.MultiWriter(stderr, stderrCapture)
 		exitCode := runOnce(refreshedThisRun, teeStderr)
 
-		// Sad-path self-healing: if ssh failed auth (255 + publickey / too many auth failures)
+		// Sad-path self-healing: if auth failed (publickey / too many auth failures)
 		// using a warm cache that hasn't been refreshed yet this run, refresh ONCE and retry
 		// ONLY if the offered key set actually changed!
-		if exitCode == 255 && !refreshedThisRun && isSSHAuthKeyFailure(stderrCapture.String()) {
+		if isRetryableExitCode(exitCode) && !refreshedThisRun && isSSHAuthKeyFailure(stderrCapture.String()) {
 			rCtx, rCancel := context.WithTimeout(ctx, 60*time.Second)
 			refreshed, rErr := sshagent.RefreshCache(rCtx, cachePath, client, effPol)
 			rCancel()
@@ -413,18 +565,120 @@ func runGitSSH(sshArgs []string, explicitPolicy, workspaceDir string, stdin io.R
 
 	default:
 		fmt.Fprintf(stderr,
-			"agy-1pass git-ssh error: 1Password authentication is %s (authMode=%q); run `agy-1pass auth set-service-account` or `agy-1pass policy set-account`\n",
+			"agy-1pass %s error: 1Password authentication is %s (authMode=%q); run `agy-1pass auth set-service-account` or `agy-1pass policy set-account`\n",
+			label, authStatus.EffectiveBackend, authStatus.AuthMode,
+		)
+		return 1
+	}
+}
+
+func runSSHRun(cmdArgs []string, explicitPolicy, workspaceDir, hostOverride string, stdin io.Reader, stdout, stderr io.Writer, deps cliDeps) int {
+	if len(cmdArgs) == 0 || strings.TrimSpace(cmdArgs[0]) == "" {
+		fmt.Fprintln(stderr, "agy-1pass ssh run error: missing command (usage: agy-1pass ssh run [--policy <path>] [--workspace <dir>] [--host <host>] -- <cmd> [args...])")
+		return 2
+	}
+
+	policyPath, _ := policy.ResolvePolicyPath(explicitPolicy)
+	pol, err := policy.LoadPolicy(policyPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "agy-1pass ssh run error: failed to load policy %q (fail-closed): %v\n", policyPath, err)
+		return 1
+	}
+
+	getenv := deps.getenv
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	authStatus := opclient.InspectAuthStatus(pol, tokenstore.New(policyPath, deps.keyring).Exists(), getenv)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	execFn := deps.execSubprocess
+	if execFn == nil {
+		execFn = defaultExecSubprocess
+	}
+	environFn := deps.environ
+	if environFn == nil {
+		environFn = os.Environ
+	}
+
+	switch authStatus.EffectiveBackend {
+	case "desktop":
+		// Execute directly without a shell wrapper, inheriting default Desktop SSH_AUTH_SOCK.
+		childEnv := buildSanitizedChildEnv(environFn(), nil)
+		return execFn(ctx, cmdArgs[0], cmdArgs[1:], childEnv, stdin, stdout, stderr)
+
+	case "service-account":
+		effPol, _, err := effectivePolicyForDir(pol, workspaceDir)
+		if err != nil {
+			fmt.Fprintf(stderr, "agy-1pass ssh run error: %v\n", err)
+			return 1
+		}
+		if len(effPol.AllowedVaults) == 0 {
+			fmt.Fprintf(stderr, "agy-1pass ssh run error: %v: run `agy-1pass policy allow-vault \"<vault>\"` (or `--workspace <dir>`)\n", sshagent.ErrNoAllowedVaults)
+			return 1
+		}
+
+		cachePath := sshagent.CachePath(policyPath)
+		client := makeOpClient(policyPath, deps)
+
+		keyFilter := ""
+		if targetHost := normalizeSSHDestinationHost(hostOverride); targetHost != "" {
+			keyFilter, _ = effPol.ResolveSSHHostKey(targetHost)
+		}
+
+		refreshedThisRun := false
+		cacheInfo, infoErr := sshagent.CacheInfo(policyPath, effPol)
+		if infoErr != nil || cacheInfo == nil || !cacheInfo.Exists || cacheInfo.Stale || len(cacheInfo.Entries) == 0 {
+			rCtx, rCancel := context.WithTimeout(ctx, 60*time.Second)
+			_, rErr := sshagent.RefreshCache(rCtx, cachePath, client, effPol)
+			rCancel()
+			if rErr != nil {
+				fmt.Fprintf(stderr, "agy-1pass ssh run error: refresh SSH public-key cache: %v\n", rErr)
+				return 1
+			}
+			refreshedThisRun = true
+		}
+
+		ag, err := sshagent.NewAgent(ctx, sshagent.AgentConfig{
+			CachePath:        cachePath,
+			Client:           client,
+			Policy:           effPol,
+			KeyFilter:        keyFilter,
+			AlreadyRefreshed: refreshedThisRun,
+		})
+		if err != nil {
+			fmt.Fprintf(stderr, "agy-1pass ssh run error: %v\n", err)
+			return 1
+		}
+		srv, err := sshagent.StartServer(ag)
+		if err != nil {
+			fmt.Fprintf(stderr, "agy-1pass ssh run error: start ephemeral SSH agent: %v\n", err)
+			return 1
+		}
+		defer func() { _ = srv.Close() }()
+
+		childEnv := buildSanitizedChildEnv(environFn(), map[string]string{
+			"SSH_AUTH_SOCK": srv.PipePath,
+		})
+		// Execute directly without any shell wrapper.
+		return execFn(ctx, cmdArgs[0], cmdArgs[1:], childEnv, stdin, stdout, stderr)
+
+	default:
+		fmt.Fprintf(stderr,
+			"agy-1pass ssh run error: 1Password authentication is %s (authMode=%q); run `agy-1pass auth set-service-account` or `agy-1pass policy set-account`\n",
 			authStatus.EffectiveBackend, authStatus.AuthMode,
 		)
 		return 1
 	}
 }
 
-func runGitSign(signArgs []string, explicitPolicy, workspaceDir string, stdin io.Reader, stdout, stderr io.Writer, deps cliDeps) int {
+func runSSHSign(signArgs []string, explicitPolicy, workspaceDir string, stdin io.Reader, stdout, stderr io.Writer, deps cliDeps) int {
 	policyPath, _ := policy.ResolvePolicyPath(explicitPolicy)
 	pol, err := policy.LoadPolicy(policyPath)
 	if err != nil {
-		fmt.Fprintf(stderr, "agy-1pass git-sign error: failed to load policy %q (fail-closed): %v\n", policyPath, err)
+		fmt.Fprintf(stderr, "agy-1pass ssh sign error: failed to load policy %q (fail-closed): %v\n", policyPath, err)
 		return 1
 	}
 
@@ -469,13 +723,13 @@ func runGitSign(signArgs []string, explicitPolicy, workspaceDir string, stdin io
 		}
 		signBin, err := findSign()
 		if err != nil {
-			fmt.Fprintf(stderr, "agy-1pass git-sign error: %v\n", err)
+			fmt.Fprintf(stderr, "agy-1pass ssh sign error: %v\n", err)
 			return 1
 		}
 
 		prep, err := prepareGitSignArgsForHost(ctx, signArgs, isSignOp, deps)
 		if err != nil {
-			fmt.Fprintf(stderr, "agy-1pass git-sign error: %v\n", err)
+			fmt.Fprintf(stderr, "agy-1pass ssh sign error: %v\n", err)
 			return 1
 		}
 		defer prep.Cleanup()
@@ -484,7 +738,7 @@ func runGitSign(signArgs []string, explicitPolicy, workspaceDir string, stdin io
 		exitCode := execFn(ctx, signBin, prep.args, childEnv, stdin, stdout, stderr)
 		if exitCode == 0 && isSignOp {
 			if fErr := prep.FinalizeSignOutputs(); fErr != nil {
-				fmt.Fprintf(stderr, "agy-1pass git-sign error: %v\n", fErr)
+				fmt.Fprintf(stderr, "agy-1pass ssh sign error: %v\n", fErr)
 				return 1
 			}
 		}
@@ -497,13 +751,13 @@ func runGitSign(signArgs []string, explicitPolicy, workspaceDir string, stdin io
 		}
 		keygenBin, err := findKeygen()
 		if err != nil {
-			fmt.Fprintf(stderr, "agy-1pass git-sign error: %v\n", err)
+			fmt.Fprintf(stderr, "agy-1pass ssh sign error: %v\n", err)
 			return 1
 		}
 
 		prep, err := prepareGitSignArgsForHost(ctx, signArgs, isSignOp, deps)
 		if err != nil {
-			fmt.Fprintf(stderr, "agy-1pass git-sign error: %v\n", err)
+			fmt.Fprintf(stderr, "agy-1pass ssh sign error: %v\n", err)
 			return 1
 		}
 		defer prep.Cleanup()
@@ -517,11 +771,11 @@ func runGitSign(signArgs []string, explicitPolicy, workspaceDir string, stdin io
 
 		effPol, _, err := effectivePolicyForDir(pol, workspaceDir)
 		if err != nil {
-			fmt.Fprintf(stderr, "agy-1pass git-sign error: %v\n", err)
+			fmt.Fprintf(stderr, "agy-1pass ssh sign error: %v\n", err)
 			return 1
 		}
 		if len(effPol.AllowedVaults) == 0 {
-			fmt.Fprintf(stderr, "agy-1pass git-sign error: %v: run `agy-1pass policy allow-vault \"<vault>\"` (or `--workspace <dir>`)\n", sshagent.ErrNoAllowedVaults)
+			fmt.Fprintf(stderr, "agy-1pass ssh sign error: %v: run `agy-1pass policy allow-vault \"<vault>\"` (or `--workspace <dir>`)\n", sshagent.ErrNoAllowedVaults)
 			return 1
 		}
 
@@ -531,7 +785,7 @@ func runGitSign(signArgs []string, explicitPolicy, workspaceDir string, stdin io
 			Policy:    effPol,
 		})
 		if err != nil {
-			fmt.Fprintf(stderr, "agy-1pass git-sign error: %v\n", err)
+			fmt.Fprintf(stderr, "agy-1pass ssh sign error: %v\n", err)
 			return 1
 		}
 
@@ -545,7 +799,7 @@ func runGitSign(signArgs []string, explicitPolicy, workspaceDir string, stdin io
 
 		srv, err := sshagent.StartServer(ag)
 		if err != nil {
-			fmt.Fprintf(stderr, "agy-1pass git-sign error: start ephemeral SSH agent: %v\n", err)
+			fmt.Fprintf(stderr, "agy-1pass ssh sign error: start ephemeral SSH agent: %v\n", err)
 			return 1
 		}
 		defer func() { _ = srv.Close() }()
@@ -556,7 +810,7 @@ func runGitSign(signArgs []string, explicitPolicy, workspaceDir string, stdin io
 		exitCode := execFn(ctx, keygenBin, prep.args, childEnv, stdin, stdout, stderr)
 		if exitCode == 0 {
 			if fErr := prep.FinalizeSignOutputs(); fErr != nil {
-				fmt.Fprintf(stderr, "agy-1pass git-sign error: %v\n", fErr)
+				fmt.Fprintf(stderr, "agy-1pass ssh sign error: %v\n", fErr)
 				return 1
 			}
 		}
@@ -564,7 +818,7 @@ func runGitSign(signArgs []string, explicitPolicy, workspaceDir string, stdin io
 
 	default:
 		fmt.Fprintf(stderr,
-			"agy-1pass git-sign error: 1Password authentication is %s (authMode=%q); run `agy-1pass auth set-service-account` or `agy-1pass policy set-account`\n",
+			"agy-1pass ssh sign error: 1Password authentication is %s (authMode=%q); run `agy-1pass auth set-service-account` or `agy-1pass policy set-account`\n",
 			authStatus.EffectiveBackend, authStatus.AuthMode,
 		)
 		return 1
@@ -657,6 +911,141 @@ func extractSSHTargetHost(args []string) string {
 	}
 
 	return normalizeSSHDestinationHost(dest)
+}
+
+// extractSCPTargetHost parses OpenSSH scp(1) argv and returns the first remote
+// target host (supporting [user@]host:path, [user@][ipv6]:path, and scp://user@host:port/path
+// while ignoring local paths including Windows drive letters like C:\foo).
+func extractSCPTargetHost(args []string) string {
+	const scpOptsWithArg = "cDFiJloPSX"
+
+	var positionals []string
+	afterDoubleDash := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if afterDoubleDash {
+			positionals = append(positionals, a)
+			continue
+		}
+		if a == "--" {
+			afterDoubleDash = true
+			continue
+		}
+		if strings.HasPrefix(a, "-") && len(a) > 1 {
+			flags := a[1:]
+			consumedNext := false
+			for j := 0; j < len(flags); j++ {
+				if strings.IndexByte(scpOptsWithArg, flags[j]) >= 0 {
+					if j == len(flags)-1 {
+						consumedNext = true
+					}
+					break
+				}
+			}
+			if consumedNext {
+				i++
+			}
+			continue
+		}
+		positionals = append(positionals, a)
+	}
+
+	for _, arg := range positionals {
+		if h := parseRemoteSpecHost(arg, "scp://", false); h != "" {
+			return h
+		}
+	}
+	return ""
+}
+
+// extractSFTPTargetHost parses OpenSSH sftp(1) argv and returns the remote target
+// host (supporting [user@]host[:path], [user@][ipv6][:path], and sftp://user@host:port/path).
+func extractSFTPTargetHost(args []string) string {
+	const sftpOptsWithArg = "BbcDFiJloPRSsX"
+
+	var dest string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			if i+1 < len(args) {
+				dest = args[i+1]
+			}
+			break
+		}
+		if strings.HasPrefix(a, "-") && len(a) > 1 {
+			flags := a[1:]
+			consumedNext := false
+			for j := 0; j < len(flags); j++ {
+				if strings.IndexByte(sftpOptsWithArg, flags[j]) >= 0 {
+					if j == len(flags)-1 {
+						consumedNext = true
+					}
+					break
+				}
+			}
+			if consumedNext {
+				i++
+			}
+			continue
+		}
+		dest = a
+		break
+	}
+	if dest == "" {
+		return ""
+	}
+	return parseRemoteSpecHost(dest, "sftp://", true)
+}
+
+func parseRemoteSpecHost(raw, uriScheme string, allowBareHost bool) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.HasPrefix(strings.ToLower(s), uriScheme) {
+		u, err := url.Parse(s)
+		if err != nil {
+			return ""
+		}
+		return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
+	}
+
+	// Look for remote `host:path` syntax (or bare host when allowBareHost is true, e.g. sftp).
+	colonIdx := findRemoteHostColon(s)
+	if colonIdx < 0 {
+		if !allowBareHost {
+			return ""
+		}
+		return normalizeSSHDestinationHost(s)
+	}
+
+	hostPart := s[:colonIdx]
+	// Reject Windows drive letters (C:\foo, D:/bar) and local paths containing slashes before ':'.
+	if len(hostPart) == 1 && ((hostPart[0] >= 'a' && hostPart[0] <= 'z') || (hostPart[0] >= 'A' && hostPart[0] <= 'Z')) {
+		return ""
+	}
+	if strings.ContainsAny(hostPart, `/\`) {
+		return ""
+	}
+	return normalizeSSHDestinationHost(hostPart)
+}
+
+// findRemoteHostColon locates the ':' separating [user@]host (or [user@][ipv6]) from :path.
+func findRemoteHostColon(s string) int {
+	inBracket := false
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '[':
+			inBracket = true
+		case ']':
+			inBracket = false
+		case ':':
+			if !inBracket {
+				return i
+			}
+		}
+	}
+	return -1
 }
 
 func normalizeSSHDestinationHost(dest string) string {
@@ -797,40 +1186,38 @@ func isStrippedBrokerEnvKey(k string) bool {
 	return strings.HasPrefix(upper, "OP_SESSION_")
 }
 
-func findSSHBinary() (string, error) {
+func findOpenSSHBinary(name string) (string, error) {
 	if runtime.GOOS == "windows" {
 		sysRoot := strings.TrimSpace(os.Getenv("SystemRoot"))
 		if sysRoot == "" {
 			sysRoot = `C:\Windows`
 		}
-		winSSH := filepath.Join(sysRoot, "System32", "OpenSSH", "ssh.exe")
-		if fileExists(winSSH) {
-			return winSSH, nil
+		winBin := filepath.Join(sysRoot, "System32", "OpenSSH", name+".exe")
+		if fileExists(winBin) {
+			return winBin, nil
 		}
 	}
-	p, err := exec.LookPath("ssh")
+	p, err := exec.LookPath(name)
 	if err != nil {
-		return "", errors.New("OpenSSH `ssh` executable not found on PATH")
+		return "", fmt.Errorf("OpenSSH `%s` executable not found on PATH", name)
 	}
 	return p, nil
 }
 
+func findSSHBinary() (string, error) {
+	return findOpenSSHBinary("ssh")
+}
+
+func findSCPBinary() (string, error) {
+	return findOpenSSHBinary("scp")
+}
+
+func findSFTPBinary() (string, error) {
+	return findOpenSSHBinary("sftp")
+}
+
 func findSSHKeygenBinary() (string, error) {
-	if runtime.GOOS == "windows" {
-		sysRoot := strings.TrimSpace(os.Getenv("SystemRoot"))
-		if sysRoot == "" {
-			sysRoot = `C:\Windows`
-		}
-		winKeygen := filepath.Join(sysRoot, "System32", "OpenSSH", "ssh-keygen.exe")
-		if fileExists(winKeygen) {
-			return winKeygen, nil
-		}
-	}
-	p, err := exec.LookPath("ssh-keygen")
-	if err != nil {
-		return "", errors.New("OpenSSH `ssh-keygen` executable not found on PATH")
-	}
-	return p, nil
+	return findOpenSSHBinary("ssh-keygen")
 }
 
 func findOPSSHSignBinary() (string, error) {
@@ -869,8 +1256,11 @@ func printSSHUsage(w io.Writer) {
 	fmt.Fprintf(w, `Usage:
   agy-1pass ssh [--policy <path>] [--workspace <dir>] list
   agy-1pass ssh [--policy <path>] [--workspace <dir>] refresh
-  agy-1pass git-ssh [--policy <path>] [--workspace <dir>] [--] <ssh-args...>
+  agy-1pass ssh exec [--policy <path>] [--workspace <dir>] [--] <ssh-args...>
+  agy-1pass ssh run [--policy <path>] [--workspace <dir>] [--host <host>] [--] <cmd> [args...]
+  agy-1pass ssh sign [--policy <path>] [--workspace <dir>] [--] -Y <ssh-keygen-args...>
   agy-1pass -Y <ssh-keygen-args...>
-  agy-1pass git-sign [--policy <path>] [--workspace <dir>] [--] -Y <ssh-keygen-args...>
+  agy-1pass scp [--policy <path>] [--workspace <dir>] [--] <scp-args...>
+  agy-1pass sftp [--policy <path>] [--workspace <dir>] [--] <sftp-args...>
 `)
 }

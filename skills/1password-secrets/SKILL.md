@@ -136,6 +136,6 @@ agy-1pass policy --workspace /path/to/repo show
 
 After the user approves the policy or auth change, retry the original `agy-1pass_broker` tool call.
 
-### Step 6 — Git SSH Push & Commit Signing
+### Step 6 — SSH Servers, SCP/SFTP & Git Commit Signing
 
-For setting up or troubleshooting 1Password SSH keys for Git push (`agy-1pass git-ssh`), SSH commit signing (`agy-1pass -Y` / `git-sign`), or cached SSH public keys (`agy-1pass ssh list|refresh`), switch to the dedicated **`1password-ssh-git`** skill (never extract SSH private keys with `op read`).
+For remote SSH (`agy-1pass ssh exec`), file transfers (`agy-1pass scp`, `agy-1pass sftp`), generic `SSH_AUTH_SOCK` wrappers (`agy-1pass ssh run`), SSH commit signing (`agy-1pass -Y` / `agy-1pass ssh sign`), or cached SSH public keys (`agy-1pass ssh list|refresh`), switch to the dedicated **`1password-ssh-git`** skill (always prefer `agy-1pass` SSH commands over bare `ssh`/`scp`/`sftp`, and never extract SSH private keys with `op read`).

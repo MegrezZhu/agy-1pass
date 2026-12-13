@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/agent"
 
 	"agy-1pass/internal/opclient"
 	"agy-1pass/internal/policy"
@@ -230,7 +231,7 @@ func TestCLI_SSHRefreshAndList_WorkspaceScopingAndZeroPrivateKeys(t *testing.T) 
 	}
 }
 
-func TestCLI_GitSSH_DesktopVsServiceAccountAndEnvSanitization(t *testing.T) {
+func TestCLI_SSHExec_DesktopVsServiceAccountAndEnvSanitization(t *testing.T) {
 	tmpDir := t.TempDir()
 	policyPath := filepath.Join(tmpDir, "policy.json")
 	kr := newMemKeyring()
@@ -298,7 +299,7 @@ func TestCLI_GitSSH_DesktopVsServiceAccountAndEnvSanitization(t *testing.T) {
 
 	var stdout, stderr bytes.Buffer
 	code := runWithDeps(
-		[]string{"git-ssh", "--policy", policyPath, "-p", "2222", "-o", "SendEnv=GIT_PROTOCOL", "git@github.com", "git-upload-pack", "'org/repo.git'"},
+		[]string{"ssh", "exec", "--policy", policyPath, "-p", "2222", "-o", "SendEnv=GIT_PROTOCOL", "git@github.com", "git-upload-pack", "'org/repo.git'"},
 		strings.NewReader(""), &stdout, &stderr, deps,
 	)
 	if code != 7 {
@@ -309,7 +310,7 @@ func TestCLI_GitSSH_DesktopVsServiceAccountAndEnvSanitization(t *testing.T) {
 	}
 	wantDesktopArgs := []string{"-p", "2222", "-o", "SendEnv=GIT_PROTOCOL", "git@github.com", "git-upload-pack", "'org/repo.git'"}
 	if strings.Join(gotArgs, "\x00") != strings.Join(wantDesktopArgs, "\x00") {
-		t.Fatalf("desktop git-ssh mangled args: got %v want %v", gotArgs, wantDesktopArgs)
+		t.Fatalf("desktop ssh exec mangled args: got %v want %v", gotArgs, wantDesktopArgs)
 	}
 	if _, leaked := envHasKey(gotEnv, "OP_SERVICE_ACCOUNT_TOKEN"); leaked {
 		t.Fatalf("OP_SERVICE_ACCOUNT_TOKEN leaked to child ssh env")
@@ -318,10 +319,11 @@ func TestCLI_GitSSH_DesktopVsServiceAccountAndEnvSanitization(t *testing.T) {
 		t.Fatalf("OP_SESSION_my leaked to child ssh env")
 	}
 	if sock, ok := envHasKey(gotEnv, "SSH_AUTH_SOCK"); !ok || sock != "/existing/desktop/agent" {
-		t.Fatalf("desktop git-ssh should preserve existing SSH_AUTH_SOCK, got (%q, %v)", sock, ok)
+		t.Fatalf("desktop ssh exec should preserve existing SSH_AUTH_SOCK, got (%q, %v)", sock, ok)
 	}
 
 	// 2. Service-account mode: starts ephemeral agent, prepends -o IdentityAgent=..., sets SSH_AUTH_SOCK, strips SA token!
+	// Also test `ssh --policy <path> exec ...` flag placement.
 	if err := policy.SavePolicy(policyPath, &policy.Policy{
 		AuthMode:      "service-account",
 		AllowedVaults: []string{"Dev"},
@@ -342,11 +344,11 @@ func TestCLI_GitSSH_DesktopVsServiceAccountAndEnvSanitization(t *testing.T) {
 	stdout.Reset()
 	stderr.Reset()
 	code = runWithDeps(
-		[]string{"git-ssh", "--policy", policyPath, "-p", "22", "git@github.com"},
+		[]string{"ssh", "--policy", policyPath, "exec", "-p", "22", "git@github.com"},
 		strings.NewReader(""), &stdout, &stderr, deps,
 	)
 	if code != 0 {
-		t.Fatalf("sa git-ssh failed (code %d): stderr=%q", code, stderr.String())
+		t.Fatalf("sa ssh exec failed (code %d): stderr=%q", code, stderr.String())
 	}
 	if len(gotArgs) != 5 || gotArgs[0] != "-o" || !strings.HasPrefix(gotArgs[1], "IdentityAgent=") {
 		t.Fatalf("expected prepended -o IdentityAgent=..., got %v", gotArgs)
@@ -355,7 +357,7 @@ func TestCLI_GitSSH_DesktopVsServiceAccountAndEnvSanitization(t *testing.T) {
 		t.Fatalf("expected Windows //./pipe/ IdentityAgent arg, got %q", gotArgs[1])
 	}
 	if gotArgs[2] != "-p" || gotArgs[3] != "22" || gotArgs[4] != "git@github.com" {
-		t.Fatalf("sa git-ssh did not preserve trailing ssh args: %v", gotArgs)
+		t.Fatalf("sa ssh exec did not preserve trailing ssh args: %v", gotArgs)
 	}
 	sock, ok := envHasKey(gotEnv, "SSH_AUTH_SOCK")
 	if !ok || sock == "/existing/desktop/agent" || !strings.Contains(sock, "agy-1pass-ssh-") {
@@ -366,7 +368,7 @@ func TestCLI_GitSSH_DesktopVsServiceAccountAndEnvSanitization(t *testing.T) {
 	}
 }
 
-func TestCLI_GitSign_DesktopVerifyZeroCallsAndServiceAccountSign(t *testing.T) {
+func TestCLI_SSHSign_DesktopVerifyZeroCallsAndServiceAccountSign(t *testing.T) {
 	tmpDir := t.TempDir()
 	policyPath := filepath.Join(tmpDir, "policy.json")
 	kr := newMemKeyring()
@@ -478,21 +480,21 @@ func TestCLI_GitSign_DesktopVerifyZeroCallsAndServiceAccountSign(t *testing.T) {
 		}
 	}
 
-	// 3. Service-account mode: `git-sign --policy <path> -Y sign ...` starts ephemeral agent + strips SA token!
+	// 3. Service-account mode: `ssh sign --policy <path> -Y sign ...` starts ephemeral agent + strips SA token!
 	gotBin = ""
 	gotArgs = nil
 	gotEnv = nil
 	stdout.Reset()
 	stderr.Reset()
-	code = runWithDeps([]string{"git-sign", "--policy", policyPath, "-Y", "sign", "-n", "git", "-f", "key.pub", "msg.txt"}, strings.NewReader(""), &stdout, &stderr, deps)
+	code = runWithDeps([]string{"ssh", "sign", "--policy", policyPath, "-Y", "sign", "-n", "git", "-f", "key.pub", "msg.txt"}, strings.NewReader(""), &stdout, &stderr, deps)
 	if code != 0 {
-		t.Fatalf("sa git-sign -Y sign failed (code %d): stderr=%q", code, stderr.String())
+		t.Fatalf("sa ssh sign -Y sign failed (code %d): stderr=%q", code, stderr.String())
 	}
 	if gotBin != "/fake/ssh-keygen" {
 		t.Fatalf("expected /fake/ssh-keygen, got %q", gotBin)
 	}
 	if strings.Join(gotArgs, " ") != "-Y sign -n git -f key.pub msg.txt" {
-		t.Fatalf("unexpected sa git-sign args: %v", gotArgs)
+		t.Fatalf("unexpected sa ssh sign args: %v", gotArgs)
 	}
 	sock, ok := envHasKey(gotEnv, "SSH_AUTH_SOCK")
 	if !ok || !strings.Contains(sock, "agy-1pass-ssh-") {
@@ -607,7 +609,7 @@ func TestExtractSSHTargetHost(t *testing.T) {
 	}
 }
 
-func TestCLI_GitSSH_SadPathAutoRefreshRetryAndNoLoop(t *testing.T) {
+func TestCLI_SSHExec_SadPathAutoRefreshRetryAndNoLoop(t *testing.T) {
 	tmpDir := t.TempDir()
 	policyPath := filepath.Join(tmpDir, "policy.json")
 	kr := newMemKeyring()
@@ -659,7 +661,7 @@ func TestCLI_GitSSH_SadPathAutoRefreshRetryAndNoLoop(t *testing.T) {
 		},
 	}
 	var stdout, stderr bytes.Buffer
-	if code := runWithDeps([]string{"git-ssh", "--policy", policyPath, "git@github.com"}, strings.NewReader(""), &stdout, &stderr, deps); code != 0 {
+	if code := runWithDeps([]string{"ssh", "exec", "--policy", policyPath, "git@github.com"}, strings.NewReader(""), &stdout, &stderr, deps); code != 0 {
 		t.Fatalf("happy path failed: code=%d stderr=%q", code, stderr.String())
 	}
 	if sshCalls != 1 || mockHappy.discoverCalls != 0 {
@@ -697,7 +699,7 @@ func TestCLI_GitSSH_SadPathAutoRefreshRetryAndNoLoop(t *testing.T) {
 	}
 	stdout.Reset()
 	stderr.Reset()
-	if code := runWithDeps([]string{"git-ssh", "--policy", policyPath, "git@github.com"}, strings.NewReader(""), &stdout, &stderr, deps); code != 0 {
+	if code := runWithDeps([]string{"ssh", "exec", "--policy", policyPath, "git@github.com"}, strings.NewReader(""), &stdout, &stderr, deps); code != 0 {
 		t.Fatalf("sad-path retry failed: code=%d stderr=%q", code, stderr.String())
 	}
 	if sshCalls != 2 || mockRotated.discoverCalls != 1 {
@@ -735,7 +737,7 @@ func TestCLI_GitSSH_SadPathAutoRefreshRetryAndNoLoop(t *testing.T) {
 	}
 	stdout.Reset()
 	stderr.Reset()
-	if code := runWithDeps([]string{"git-ssh", "--policy", policyPath, "git@github.com"}, strings.NewReader(""), &stdout, &stderr, deps); code != 255 {
+	if code := runWithDeps([]string{"ssh", "exec", "--policy", policyPath, "git@github.com"}, strings.NewReader(""), &stdout, &stderr, deps); code != 255 {
 		t.Fatalf("expected exit 255 when keys unchanged, got %d", code)
 	}
 	if sshCalls != 1 || mockSame.discoverCalls != 1 {
@@ -743,7 +745,7 @@ func TestCLI_GitSSH_SadPathAutoRefreshRetryAndNoLoop(t *testing.T) {
 	}
 }
 
-func TestCLI_GitSign_PreflightCacheMissRefresh(t *testing.T) {
+func TestCLI_SSHSign_PreflightCacheMissRefresh(t *testing.T) {
 	tmpDir := t.TempDir()
 	policyPath := filepath.Join(tmpDir, "policy.json")
 	kr := newMemKeyring()
@@ -811,11 +813,11 @@ func TestCLI_GitSign_PreflightCacheMissRefresh(t *testing.T) {
 
 	var stdout, stderr bytes.Buffer
 	code := runWithDeps(
-		[]string{"git-sign", "--policy", policyPath, "-Y", "sign", "-n", "git", "-f", pubFile, "payload.txt"},
+		[]string{"ssh", "sign", "--policy", policyPath, "-Y", "sign", "-n", "git", "-f", pubFile, "payload.txt"},
 		strings.NewReader(""), &stdout, &stderr, deps,
 	)
 	if code != 0 {
-		t.Fatalf("git-sign preflight failed (code %d): stderr=%q", code, stderr.String())
+		t.Fatalf("ssh sign preflight failed (code %d): stderr=%q", code, stderr.String())
 	}
 	if discoveredBeforeKeygen != 1 {
 		t.Fatalf("expected pre-flight DiscoverSSHKeys BEFORE ssh-keygen started, got %d", discoveredBeforeKeygen)
@@ -908,5 +910,451 @@ func TestCLI_PolicySetUnsetSSHHost_AndSSHListCacheAge(t *testing.T) {
 	}
 	if !strings.Contains(stdout.String(), "SSH public-key cache: 1 key(s), updated 2d ago (stale") || !strings.Contains(stdout.String(), "Aged Key") {
 		t.Fatalf("expected stale cache age header in ssh list:\n%s", stdout.String())
+	}
+}
+
+func TestCLI_RemovedLegacySubcommandsRejected(t *testing.T) {
+	for _, legacy := range []string{"git" + "-ssh", "git" + "-sign"} {
+		var stdout, stderr bytes.Buffer
+		code := runWithDeps([]string{legacy, "git@github.com"}, strings.NewReader(""), &stdout, &stderr, cliDeps{})
+		if code == 0 {
+			t.Fatalf("expected removed subcommand %q to fail, got exit 0", legacy)
+		}
+		if !strings.Contains(stderr.String(), "unknown subcommand") {
+			t.Fatalf("expected unknown subcommand error for %q, got stderr=%q", legacy, stderr.String())
+		}
+	}
+}
+
+func TestExtractSCPTargetHost(t *testing.T) {
+	cases := []struct {
+		args []string
+		want string
+	}{
+		{[]string{"file.txt", "ubuntu:/tmp/"}, "ubuntu"},
+		{[]string{"-P", "2222", "-r", "-o", "BatchMode=yes", `C:\Users\alice\file.txt`, "deploy@Ubuntu.Local.:/srv/app"}, "ubuntu.local"},
+		{[]string{"-rpv", "-i", "/home/u/.ssh/id", "-J", "bastion", "user@nas.home:/backups/db.sql", "./local/"}, "nas.home"},
+		{[]string{"-O", "./dir/file:with:colon.txt", "prod.example.com:/var/data"}, "prod.example.com"},
+		{[]string{"scp://deploy@files.corp.example:2222/drop/a.tar.gz", "."}, "files.corp.example"},
+		{[]string{"local.bin", "deploy@[2001:db8::1]:/opt/bin"}, "2001:db8::1"},
+		{[]string{"-c", "aes256-gcm@openssh.com", "--", "-weird.txt", "box.lan:/tmp/"}, "box.lan"},
+		{[]string{`C:\a\b.txt`, `D:\c\d.txt`}, ""},
+		{[]string{"./local-a", "./local-b"}, ""},
+	}
+	for _, tc := range cases {
+		if got := extractSCPTargetHost(tc.args); got != tc.want {
+			t.Fatalf("extractSCPTargetHost(%v) = %q, want %q", tc.args, got, tc.want)
+		}
+	}
+}
+
+func TestExtractSFTPTargetHost(t *testing.T) {
+	cases := []struct {
+		args []string
+		want string
+	}{
+		{[]string{"ubuntu"}, "ubuntu"},
+		{[]string{"-P", "2222", "-b", "batch.sftp", "-o", "BatchMode=yes", "deploy@NAS.Local.:/incoming"}, "nas.local"},
+		{[]string{"-B", "32768", "-R", "64", "-v", "sftp://admin@storage.example.com:2200/uploads"}, "storage.example.com"},
+		{[]string{"-i", "id_ed25519", "[::1]:/tmp"}, "::1"},
+		{[]string{"-q", "--", "ops@10.0.0.5"}, "10.0.0.5"},
+		{[]string{"-o", "BatchMode=yes"}, ""},
+	}
+	for _, tc := range cases {
+		if got := extractSFTPTargetHost(tc.args); got != tc.want {
+			t.Fatalf("extractSFTPTargetHost(%v) = %q, want %q", tc.args, got, tc.want)
+		}
+	}
+}
+
+func listAgentKeyFingerprints(t *testing.T, sockPath string) []string {
+	t.Helper()
+	conn, err := dialTestAgentSock(sockPath)
+	if err != nil {
+		t.Fatalf("dial ephemeral SSH agent %q: %v", sockPath, err)
+	}
+	defer func() { _ = conn.Close() }()
+	keys, err := agent.NewClient(conn).List()
+	if err != nil {
+		t.Fatalf("agent.List(): %v", err)
+	}
+	fps := make([]string, 0, len(keys))
+	for _, k := range keys {
+		pub, err := ssh.ParsePublicKey(k.Marshal())
+		if err != nil {
+			t.Fatalf("ssh.ParsePublicKey: %v", err)
+		}
+		fps = append(fps, ssh.FingerprintSHA256(pub))
+	}
+	return fps
+}
+
+func TestCLI_SCPAndSFTP_DesktopServiceAccountHostFilterAndRetry(t *testing.T) {
+	tmpDir := t.TempDir()
+	policyPath := filepath.Join(tmpDir, "policy.json")
+	kr := newMemKeyring()
+	if err := tokenstore.New(policyPath, kr).Set("ops_scp_sftp_token_1234567890"); err != nil {
+		t.Fatalf("store.Set: %v", err)
+	}
+
+	pubGH, fpGH, privGH := makeCLITestEd25519(t)
+	pubUbuntu, fpUbuntu, privUbuntu := makeCLITestEd25519(t)
+	pubUbuntuNew, _, privUbuntuNew := makeCLITestEd25519(t)
+
+	seedCache := func() {
+		t.Helper()
+		if err := sshagent.SaveCache(sshagent.CachePath(policyPath), &sshagent.Cache{
+			Version:   sshagent.CacheVersion,
+			UpdatedAt: time.Now().UTC(),
+			Entries: []sshagent.CacheEntry{
+				{
+					PublicKey:  pubGH,
+					VaultID:    "v-dev",
+					VaultTitle: "Dev",
+					ItemID:     "i-gh",
+					ItemTitle:  "GitHub Key",
+					OpRef:      "op://v-dev/i-gh/private_key?ssh-format=openssh",
+				},
+				{
+					PublicKey:  pubUbuntu,
+					VaultID:    "v-dev",
+					VaultTitle: "Dev",
+					ItemID:     "i-ubuntu",
+					ItemTitle:  "Ubuntu Server Key",
+					OpRef:      "op://v-dev/i-ubuntu/private_key?ssh-format=openssh",
+				},
+			},
+		}); err != nil {
+			t.Fatalf("SaveCache: %v", err)
+		}
+	}
+
+	// 1. Desktop mode for both scp and sftp: passthrough args without IdentityAgent, preserve SSH_AUTH_SOCK, strip OP_SERVICE_ACCOUNT_TOKEN.
+	if err := policy.SavePolicy(policyPath, &policy.Policy{
+		AuthMode:       policy.AuthModeDesktop,
+		DefaultAccount: "Alice",
+		AllowedVaults:  []string{"Dev"},
+	}); err != nil {
+		t.Fatalf("SavePolicy desktop: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		cliArgs  []string
+		wantBin  string
+		wantArgs []string
+	}{
+		{
+			name:     "scp",
+			cliArgs:  []string{"scp", "--policy", policyPath, "-P", "2222", "local.txt", "ubuntu:/tmp/"},
+			wantBin:  "/fake/scp",
+			wantArgs: []string{"-P", "2222", "local.txt", "ubuntu:/tmp/"},
+		},
+		{
+			name:     "sftp",
+			cliArgs:  []string{"sftp", "--policy", policyPath, "-b", "batch.txt", "ubuntu"},
+			wantBin:  "/fake/sftp",
+			wantArgs: []string{"-b", "batch.txt", "ubuntu"},
+		},
+	} {
+		t.Run("desktop_"+tc.name, func(t *testing.T) {
+			var gotBin string
+			var gotArgs, gotEnv []string
+			deps := cliDeps{
+				keyring:     kr,
+				getenv:      func(string) string { return "" },
+				environ:     func() []string { return []string{"OP_SERVICE_ACCOUNT_TOKEN=ops_leak", "SSH_AUTH_SOCK=/desktop/agent"} },
+				findSCPBin:  func() (string, error) { return "/fake/scp", nil },
+				findSFTPBin: func() (string, error) { return "/fake/sftp", nil },
+				execSubprocess: func(_ context.Context, bin string, args []string, env []string, _ io.Reader, _, _ io.Writer) int {
+					gotBin = bin
+					gotArgs = append([]string(nil), args...)
+					gotEnv = append([]string(nil), env...)
+					return 0
+				},
+			}
+			var stdout, stderr bytes.Buffer
+			if code := runWithDeps(tc.cliArgs, strings.NewReader(""), &stdout, &stderr, deps); code != 0 {
+				t.Fatalf("desktop %s failed: code=%d stderr=%q", tc.name, code, stderr.String())
+			}
+			if gotBin != tc.wantBin || strings.Join(gotArgs, "\x00") != strings.Join(tc.wantArgs, "\x00") {
+				t.Fatalf("desktop %s got (%q, %v), want (%q, %v)", tc.name, gotBin, gotArgs, tc.wantBin, tc.wantArgs)
+			}
+			if _, leaked := envHasKey(gotEnv, "OP_SERVICE_ACCOUNT_TOKEN"); leaked {
+				t.Fatalf("OP_SERVICE_ACCOUNT_TOKEN leaked to %s", tc.name)
+			}
+			if sock, ok := envHasKey(gotEnv, "SSH_AUTH_SOCK"); !ok || sock != "/desktop/agent" {
+				t.Fatalf("desktop %s should preserve SSH_AUTH_SOCK, got (%q, %v)", tc.name, sock, ok)
+			}
+		})
+	}
+
+	// 2. Service-account mode: verifies IdentityAgent injection, SSH_AUTH_SOCK, stripped SA token,
+	// AND live sshHostKeys scoping (only Ubuntu Server Key offered when connecting to ubuntu!).
+	if err := policy.SavePolicy(policyPath, &policy.Policy{
+		AuthMode:      policy.AuthModeServiceAccount,
+		AllowedVaults: []string{"Dev"},
+		SSHHostKeys: map[string]string{
+			"ubuntu": "Ubuntu Server Key",
+		},
+	}); err != nil {
+		t.Fatalf("SavePolicy sa: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		cliArgs []string
+		wantBin string
+	}{
+		{
+			name:    "scp",
+			cliArgs: []string{"scp", "--policy", policyPath, `C:\tmp\report.txt`, "deploy@ubuntu:/var/tmp/"},
+			wantBin: "/fake/scp",
+		},
+		{
+			name:    "sftp",
+			cliArgs: []string{"sftp", "--policy", policyPath, "-P", "22", "deploy@ubuntu:/var/tmp"},
+			wantBin: "/fake/sftp",
+		},
+	} {
+		t.Run("sa_host_filter_"+tc.name, func(t *testing.T) {
+			seedCache()
+			mockClient := &cliMockOpClient{
+				vaults: []opclient.VaultMetadata{{ID: "v-dev", Title: "Dev"}},
+				resolvedSecrets: map[string]string{
+					"op://v-dev/i-gh/private_key?ssh-format=openssh":     privGH,
+					"op://v-dev/i-ubuntu/private_key?ssh-format=openssh": privUbuntu,
+				},
+			}
+			var gotBin string
+			var gotArgs, gotEnv, offeredFPs []string
+			deps := cliDeps{
+				keyring:     kr,
+				newOpClient: func(_ string, _ tokenstore.Keyring) opclient.Client { return mockClient },
+				getenv:      func(string) string { return "" },
+				environ:     func() []string { return []string{"OP_SERVICE_ACCOUNT_TOKEN=ops_leak", "SSH_AUTH_SOCK=/old/agent"} },
+				findSCPBin:  func() (string, error) { return "/fake/scp", nil },
+				findSFTPBin: func() (string, error) { return "/fake/sftp", nil },
+				execSubprocess: func(_ context.Context, bin string, args []string, env []string, _ io.Reader, _, _ io.Writer) int {
+					gotBin = bin
+					gotArgs = append([]string(nil), args...)
+					gotEnv = append([]string(nil), env...)
+					sock, ok := envHasKey(env, "SSH_AUTH_SOCK")
+					if !ok {
+						t.Fatalf("missing SSH_AUTH_SOCK")
+					}
+					offeredFPs = listAgentKeyFingerprints(t, sock)
+					return 0
+				},
+			}
+			var stdout, stderr bytes.Buffer
+			if code := runWithDeps(tc.cliArgs, strings.NewReader(""), &stdout, &stderr, deps); code != 0 {
+				t.Fatalf("sa %s failed: code=%d stderr=%q", tc.name, code, stderr.String())
+			}
+			if gotBin != tc.wantBin {
+				t.Fatalf("sa %s bin = %q, want %q", tc.name, gotBin, tc.wantBin)
+			}
+			if len(gotArgs) < 2 || gotArgs[0] != "-o" || !strings.HasPrefix(gotArgs[1], "IdentityAgent=") {
+				t.Fatalf("sa %s expected prepended -o IdentityAgent=..., got %v", tc.name, gotArgs)
+			}
+			if _, leaked := envHasKey(gotEnv, "OP_SERVICE_ACCOUNT_TOKEN"); leaked {
+				t.Fatalf("OP_SERVICE_ACCOUNT_TOKEN leaked to %s in SA mode", tc.name)
+			}
+			if len(offeredFPs) != 1 || offeredFPs[0] != fpUbuntu {
+				t.Fatalf("sa %s sshHostKeys filter expected ONLY ubuntu key (%s), got %v (github=%s)", tc.name, fpUbuntu, offeredFPs, fpGH)
+			}
+		})
+	}
+
+	// 3. Sad-path retry for scp on exit code 1 + Permission denied (publickey):
+	// rotates Ubuntu Server Key -> retries ONCE and succeeds!
+	seedCache()
+	mockRotated := &cliMockOpClient{
+		vaults: []opclient.VaultMetadata{{ID: "v-dev", Title: "Dev"}},
+		discovered: map[string][]opclient.SSHKeyItem{
+			"v-dev": {{
+				VaultID:    "v-dev",
+				VaultTitle: "Dev",
+				ItemID:     "i-ubuntu-new",
+				ItemTitle:  "Ubuntu Server Key",
+				PublicKey:  pubUbuntuNew,
+				OpRef:      "op://v-dev/i-ubuntu-new/private_key?ssh-format=openssh",
+			}},
+		},
+		resolvedSecrets: map[string]string{
+			"op://v-dev/i-ubuntu-new/private_key?ssh-format=openssh": privUbuntuNew,
+		},
+	}
+	scpCalls := 0
+	deps := cliDeps{
+		keyring:     kr,
+		newOpClient: func(_ string, _ tokenstore.Keyring) opclient.Client { return mockRotated },
+		getenv:      func(string) string { return "" },
+		environ:     func() []string { return []string{"PATH=/usr/bin"} },
+		findSCPBin:  func() (string, error) { return "/fake/scp", nil },
+		execSubprocess: func(_ context.Context, _ string, _ []string, _ []string, _ io.Reader, _, errW io.Writer) int {
+			scpCalls++
+			if scpCalls == 1 {
+				_, _ = io.WriteString(errW, "deploy@ubuntu: Permission denied (publickey).\nlost connection\n")
+				return 1
+			}
+			return 0
+		},
+	}
+	var stdout, stderr bytes.Buffer
+	if code := runWithDeps([]string{"scp", "--policy", policyPath, "local.txt", "deploy@ubuntu:/tmp/"}, strings.NewReader(""), &stdout, &stderr, deps); code != 0 {
+		t.Fatalf("scp sad-path retry failed: code=%d stderr=%q", code, stderr.String())
+	}
+	if scpCalls != 2 || mockRotated.discoverCalls != 1 {
+		t.Fatalf("expected scpCalls=2 and discover=1 on rotated key, got scpCalls=%d discover=%d", scpCalls, mockRotated.discoverCalls)
+	}
+}
+
+func TestCLI_SSHRun_ServiceAccountHostFilterAndDesktopPassthrough(t *testing.T) {
+	tmpDir := t.TempDir()
+	policyPath := filepath.Join(tmpDir, "policy.json")
+	kr := newMemKeyring()
+	if err := tokenstore.New(policyPath, kr).Set("ops_ssh_run_token_1234567890"); err != nil {
+		t.Fatalf("store.Set: %v", err)
+	}
+
+	pubGH, fpGH, privGH := makeCLITestEd25519(t)
+	pubUbuntu, fpUbuntu, privUbuntu := makeCLITestEd25519(t)
+	if err := sshagent.SaveCache(sshagent.CachePath(policyPath), &sshagent.Cache{
+		Version:   sshagent.CacheVersion,
+		UpdatedAt: time.Now().UTC(),
+		Entries: []sshagent.CacheEntry{
+			{
+				PublicKey:  pubGH,
+				VaultID:    "v-dev",
+				VaultTitle: "Dev",
+				ItemID:     "i-gh",
+				ItemTitle:  "GitHub Key",
+				OpRef:      "op://v-dev/i-gh/private_key?ssh-format=openssh",
+			},
+			{
+				PublicKey:  pubUbuntu,
+				VaultID:    "v-dev",
+				VaultTitle: "Dev",
+				ItemID:     "i-ubuntu",
+				ItemTitle:  "Ubuntu Key",
+				OpRef:      "op://v-dev/i-ubuntu/private_key?ssh-format=openssh",
+			},
+		},
+	}); err != nil {
+		t.Fatalf("SaveCache: %v", err)
+	}
+
+	// 1. Missing command returns exit code 2.
+	for _, badArgs := range [][]string{
+		{"ssh", "run", "--policy", policyPath},
+		{"ssh", "run", "--policy", policyPath, "--host", "ubuntu", "--"},
+	} {
+		var stdout, stderr bytes.Buffer
+		if code := runWithDeps(badArgs, strings.NewReader(""), &stdout, &stderr, cliDeps{}); code != 2 {
+			t.Fatalf("expected exit 2 for %v, got %d (stderr=%q)", badArgs, code, stderr.String())
+		}
+	}
+
+	// 2. Desktop mode: executes command directly (no shell wrapper), preserves SSH_AUTH_SOCK, strips OP_SERVICE_ACCOUNT_TOKEN.
+	if err := policy.SavePolicy(policyPath, &policy.Policy{
+		AuthMode:       policy.AuthModeDesktop,
+		DefaultAccount: "Alice",
+		AllowedVaults:  []string{"Dev"},
+	}); err != nil {
+		t.Fatalf("SavePolicy desktop: %v", err)
+	}
+
+	var gotBin string
+	var gotArgs, gotEnv []string
+	deps := cliDeps{
+		keyring: kr,
+		getenv:  func(string) string { return "" },
+		environ: func() []string { return []string{"OP_SERVICE_ACCOUNT_TOKEN=ops_secret", "SSH_AUTH_SOCK=/desktop/sock"} },
+		execSubprocess: func(_ context.Context, bin string, args []string, env []string, _ io.Reader, _, _ io.Writer) int {
+			gotBin = bin
+			gotArgs = append([]string(nil), args...)
+			gotEnv = append([]string(nil), env...)
+			return 0
+		},
+	}
+	var stdout, stderr bytes.Buffer
+	code := runWithDeps(
+		[]string{"ssh", "run", "--policy", policyPath, "--", "rsync", "-av", "--host", "ignored-child-arg", "./src/", "ubuntu:/dst/"},
+		strings.NewReader(""), &stdout, &stderr, deps,
+	)
+	if code != 0 {
+		t.Fatalf("desktop ssh run failed: code=%d stderr=%q", code, stderr.String())
+	}
+	if gotBin != "rsync" {
+		t.Fatalf("expected direct exec of rsync (no shell wrapper), got %q", gotBin)
+	}
+	wantChildArgs := []string{"-av", "--host", "ignored-child-arg", "./src/", "ubuntu:/dst/"}
+	if strings.Join(gotArgs, "\x00") != strings.Join(wantChildArgs, "\x00") {
+		t.Fatalf("desktop ssh run child args = %v, want %v", gotArgs, wantChildArgs)
+	}
+	if _, leaked := envHasKey(gotEnv, "OP_SERVICE_ACCOUNT_TOKEN"); leaked {
+		t.Fatalf("OP_SERVICE_ACCOUNT_TOKEN leaked to ssh run child")
+	}
+	if sock, ok := envHasKey(gotEnv, "SSH_AUTH_SOCK"); !ok || sock != "/desktop/sock" {
+		t.Fatalf("desktop ssh run should preserve SSH_AUTH_SOCK, got (%q, %v)", sock, ok)
+	}
+
+	// 3. Service-account mode with --host deploy@Ubuntu.: starts ephemeral agent scoped ONLY to Ubuntu Key,
+	// sets SSH_AUTH_SOCK, strips OP_SERVICE_ACCOUNT_TOKEN, and executes ansible-playbook directly!
+	if err := policy.SavePolicy(policyPath, &policy.Policy{
+		AuthMode:      policy.AuthModeServiceAccount,
+		AllowedVaults: []string{"Dev"},
+		SSHHostKeys: map[string]string{
+			"ubuntu": "Ubuntu Key",
+		},
+	}); err != nil {
+		t.Fatalf("SavePolicy sa: %v", err)
+	}
+
+	mockClient := &cliMockOpClient{
+		vaults: []opclient.VaultMetadata{{ID: "v-dev", Title: "Dev"}},
+		resolvedSecrets: map[string]string{
+			"op://v-dev/i-gh/private_key?ssh-format=openssh":     privGH,
+			"op://v-dev/i-ubuntu/private_key?ssh-format=openssh": privUbuntu,
+		},
+	}
+	gotBin = ""
+	gotArgs = nil
+	gotEnv = nil
+	var offeredFPs []string
+	deps.newOpClient = func(_ string, _ tokenstore.Keyring) opclient.Client { return mockClient }
+	deps.execSubprocess = func(_ context.Context, bin string, args []string, env []string, _ io.Reader, _, _ io.Writer) int {
+		gotBin = bin
+		gotArgs = append([]string(nil), args...)
+		gotEnv = append([]string(nil), env...)
+		sock, ok := envHasKey(env, "SSH_AUTH_SOCK")
+		if !ok {
+			t.Fatalf("missing SSH_AUTH_SOCK in ssh run SA mode")
+		}
+		offeredFPs = listAgentKeyFingerprints(t, sock)
+		return 3 // verify exit code propagation
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	code = runWithDeps(
+		[]string{"ssh", "run", "--policy", policyPath, "--host", "deploy@Ubuntu.", "--", "ansible-playbook", "-i", "hosts.ini", "site.yml"},
+		strings.NewReader(""), &stdout, &stderr, deps,
+	)
+	if code != 3 {
+		t.Fatalf("expected propagated exit code 3, got %d (stderr=%q)", code, stderr.String())
+	}
+	if gotBin != "ansible-playbook" || strings.Join(gotArgs, " ") != "-i hosts.ini site.yml" {
+		t.Fatalf("sa ssh run got (%q, %v)", gotBin, gotArgs)
+	}
+	if _, leaked := envHasKey(gotEnv, "OP_SERVICE_ACCOUNT_TOKEN"); leaked {
+		t.Fatalf("OP_SERVICE_ACCOUNT_TOKEN leaked in ssh run SA mode")
+	}
+	if sock, ok := envHasKey(gotEnv, "SSH_AUTH_SOCK"); !ok || !strings.Contains(sock, "agy-1pass-ssh-") {
+		t.Fatalf("expected ephemeral SSH_AUTH_SOCK in ssh run SA mode, got (%q, %v)", sock, ok)
+	}
+	if len(offeredFPs) != 1 || offeredFPs[0] != fpUbuntu {
+		t.Fatalf("sa ssh run --host ubuntu expected ONLY Ubuntu Key (%s), got %v (github=%s)", fpUbuntu, offeredFPs, fpGH)
 	}
 }

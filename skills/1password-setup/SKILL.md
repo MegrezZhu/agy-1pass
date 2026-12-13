@@ -63,7 +63,7 @@ If `setup_status` (or `agy-1pass doctor`) shows any remaining `action` / `warn` 
 3. **Workflows to enable** *(multi-select)*:
    - `API keys & local command runs (authenticated_http / run_with_secrets)`
    - `1Password Environments (1password-mcp)`
-   - `Headless Git SSH push & commit signing (agy-1pass git-ssh / -Y)`
+   - `Headless SSH servers, SCP/SFTP & Git push/commit signing (agy-1pass ssh exec / scp / sftp / ssh run / -Y)`
 
 ## Step 3 — Hand Off the Single `agy-1pass init` Terminal Wizard
 

@@ -24,8 +24,11 @@
 | `agy-1pass policy [--policy <path>] [--workspace <dir>] show` | Display the active policy path, `authMode`, global allowlists, SSH host key mappings, and configured workspaces (or effective merged policy for `--workspace`). Never prints secret values. |
 | `agy-1pass ssh [--policy <path>] [--workspace <dir>] list` | List cached (or auto-refreshed) non-secret SSH public keys (`ItemTitle`, `VaultTitle`, `Fingerprint`, `PublicKey`) plus cache age & stale status, filtered by effective policy. |
 | `agy-1pass ssh [--policy <path>] [--workspace <dir>] refresh` | Refresh non-secret `ssh-pubkey-cache.json` from allowlisted vaults (never writes private keys to disk). |
-| `agy-1pass git-ssh <ssh-args...>` | Git `core.sshCommand` wrapper: forwards to native `ssh` in `desktop` mode; in `service-account` mode, runs an ephemeral lazy SSH agent (honoring `sshHostKeys`) and auto-refreshes/retries once on `Permission denied (publickey)` / `Too many authentication failures` if the key set changed. |
-| `agy-1pass -Y ...` / `agy-1pass git-sign -Y ...` | Git `gpg.ssh.program` wrapper (with automatic WSL POSIX path translation on Windows): delegates to `op-ssh-sign` / `op-ssh-sign-wsl.exe` in `desktop` mode; in `service-account` mode, pre-refreshes cache on `-f <pubkey>` miss, uses the ephemeral lazy SSH agent for `-Y sign`, and forwards non-signing `-Y` calls (`verify`, `find-principals`, `check-novalidate`) straight to `ssh-keygen` (0 API calls). |
+| `agy-1pass ssh exec <ssh-args...>` | General SSH & Git `core.sshCommand` wrapper: forwards to native `ssh` in `desktop` mode; in `service-account` mode, runs an ephemeral lazy SSH agent (honoring `sshHostKeys`) and auto-refreshes/retries once on `Permission denied (publickey)` / `Too many authentication failures` if the key set changed. |
+| `agy-1pass scp <scp-args...>` | SCP wrapper: forwards to native `scp` in `desktop` mode; in `service-account` mode, runs the ephemeral lazy SSH agent (honoring `sshHostKeys`) with sad-path single auto-refresh retry. |
+| `agy-1pass sftp <sftp-args...>` | SFTP wrapper: forwards to native `sftp` in `desktop` mode; in `service-account` mode, runs the ephemeral lazy SSH agent (honoring `sshHostKeys`) with sad-path single auto-refresh retry. |
+| `agy-1pass ssh run [--policy <path>] [--workspace <dir>] [--host <host>] -- <cmd> [args...]` | Generic `SSH_AUTH_SOCK` wrapper for `rsync`, `ansible-playbook`, or custom SSH tools (executes `<cmd>` directly without a shell wrapper; applies `sshHostKeys` filter when `--host` matches; delegates directly in `desktop` mode). |
+| `agy-1pass -Y ...` / `agy-1pass ssh sign -Y ...` | Git `gpg.ssh.program` wrapper (with automatic WSL POSIX path translation on Windows): delegates to `op-ssh-sign` / `op-ssh-sign-wsl.exe` in `desktop` mode; in `service-account` mode, pre-refreshes cache on `-f <pubkey>` miss, uses the ephemeral lazy SSH agent for `-Y sign`, and forwards non-signing `-Y` calls (`verify`, `find-principals`, `check-novalidate`) straight to `ssh-keygen` (0 API calls). |
 | `agy-1pass doctor [--policy <path>] [--workspace <dir>]` | Read-only health check (OS/arch, Go version, `1password-mcp`, native SDK IPC library, `authMode`/effective backend/Service Account status, active policy path + resolution source, SSH host key count, workspace count / matched workspace). |
 | `agy-1pass version` | Print `agy-1pass` version string. |
 
@@ -35,7 +38,7 @@
 | :--- | :--- |
 | `PLUGIN_DATA` | Directory containing `policy.json`, `service-account.enc`, and `ssh-pubkey-cache.json` (exported automatically by Antigravity for globally installed plugins; overridden by `--policy`). |
 | `OP_ACCOUNT_NAME` | DesktopAuth account fallback used **only** when `defaultAccount` is unset in `policy.json`. |
-| `OP_SERVICE_ACCOUNT_TOKEN` | Headless/CI Service Account token fallback used only when no OS keyring envelope (`service-account.enc`) is configured; stripped from `run_with_secrets`, `git-ssh`, and `git-sign` child processes. |
+| `OP_SERVICE_ACCOUNT_TOKEN` | Headless/CI Service Account token fallback used only when no OS keyring envelope (`service-account.enc`) is configured; stripped from `run_with_secrets`, `ssh exec`, `scp`, `sftp`, `ssh run`, and `ssh sign` child processes. |
 | `AGY_1PASS_SSH_CACHE_TTL` | Soft TTL Go duration for `ssh-pubkey-cache.json` (default `24h`; `"0"` disables soft TTL). |
 | `OP_SSH_SIGN_PATH` | Optional explicit path to `op-ssh-sign` / `op-ssh-sign-wsl.exe` used in `desktop` mode. |
 

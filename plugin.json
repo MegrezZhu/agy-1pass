@@ -1,7 +1,7 @@
 {
   "name": "agy-1pass",
   "displayName": "1Password for Antigravity",
-  "description": "Secretless 1Password plugin for Antigravity: Environments MCP, local API/env credential broker, headless Git SSH signing, and leak guardrails.",
+  "description": "Secretless 1Password plugin for Antigravity: Environments MCP, local API/env credential broker, headless SSH/SCP/SFTP/Git signing, and leak guardrails.",
   "version": "0.2.0",
   "logo": "assets/logo.svg",
   "license": "Apache-2.0",
@@ -18,6 +18,6 @@
   "suggestedPrompts": [
     "Help me set up and initialize the 1Password integration for this workspace.",
     "Help me wire up agy-1pass.json for this project and run an API call or command with 1Password secrets without creating a .env file.",
-    "Help me set up headless 1Password SSH key Git push and commit signing for this repository using agy-1pass."
+    "Help me set up headless 1Password SSH keys for remote servers (ssh exec, scp, sftp) and Git push/commit signing using agy-1pass."
   ]
 }
