@@ -1540,3 +1540,179 @@ func TestBroker_SetupStatusApp_ToolMetaResourceAndReadOnlyOutput(t *testing.T) {
 		t.Fatalf("expected MCP roots anti-spoofing rejection on setup_status, got isError=%v text=%q", spoofRes.IsError, toolResultText(spoofRes))
 	}
 }
+
+func TestBroker_RunWithSecrets_ExtraEnvAndAuthVarBlocking(t *testing.T) {
+	const secretVal = "sk-extra-env-secret-999"
+	tmpDir := t.TempDir()
+	policyPath := filepath.Join(tmpDir, "policy.json")
+	if err := policy.SavePolicy(policyPath, &policy.Policy{
+		AllowedVaults: []string{"Dev"},
+	}); err != nil {
+		t.Fatalf("SavePolicy: %v", err)
+	}
+
+	mock := &mockOpClient{
+		vaults:          []opclient.VaultMetadata{{ID: "v-dev", Title: "Dev"}},
+		resolvedSecrets: map[string]string{"op://Dev/Item/token": secretVal},
+	}
+
+	var gotReq runner.RunRequest
+	cs := newTestSession(t, Config{
+		PolicyPath: policyPath,
+		OpClient:   mock,
+		RunnerFunc: func(_ context.Context, req runner.RunRequest) (*runner.RunResult, error) {
+			gotReq = req
+			return &runner.RunResult{
+				ExitCode: 0,
+				Stdout:   "cfg=" + req.ExtraEnv["ANSIBLE_CONFIG"] + " secret=" + req.Env["TOKEN"],
+			}, nil
+		},
+	})
+
+	// 1. Optional non-secret env forwarded to RunnerRequest.ExtraEnv without being scrubbed; secret IS scrubbed.
+	res, out := callToolJSON[RunWithSecretsOutput](t, cs, "run_with_secrets", map[string]any{
+		"command": []string{"wsl.exe", "-e", "ansible-playbook", "site.yml"},
+		"secrets": []string{"TOKEN=op://Dev/Item/token"},
+		"env": map[string]string{
+			"ANSIBLE_CONFIG": "/etc/ansible/ansible.cfg",
+		},
+	})
+	if res.IsError || out.ExitCode != 0 {
+		t.Fatalf("run_with_secrets with env failed: isError=%v text=%q", res.IsError, toolResultText(res))
+	}
+	if gotReq.ExtraEnv["ANSIBLE_CONFIG"] != "/etc/ansible/ansible.cfg" {
+		t.Fatalf("expected ExtraEnv forwarded, got %+v", gotReq.ExtraEnv)
+	}
+	if !strings.Contains(out.Stdout, "cfg=/etc/ansible/ansible.cfg") {
+		t.Fatalf("expected non-secret env value visible in stdout, got %q", out.Stdout)
+	}
+	if strings.Contains(out.Stdout, secretVal) || !strings.Contains(out.Stdout, scrub.RedactedPlaceholder) {
+		t.Fatalf("expected secret scrubbed from stdout, got %q", out.Stdout)
+	}
+
+	// 2. Blocking OP_SERVICE_ACCOUNT_TOKEN in env rejects BEFORE touching 1Password SDK!
+	callsBefore := mock.resolveSecCalls
+	res, _ = callToolJSON[RunWithSecretsOutput](t, cs, "run_with_secrets", map[string]any{
+		"command": []string{"go", "version"},
+		"secrets": []string{"TOKEN=op://Dev/Item/token"},
+		"env": map[string]string{
+			"OP_SERVICE_ACCOUNT_TOKEN": "ops_forbidden",
+		},
+	})
+	if !res.IsError || !strings.Contains(toolResultText(res), "blocked in env") {
+		t.Fatalf("expected OP_SERVICE_ACCOUNT_TOKEN rejected in env, got isError=%v text=%q", res.IsError, toolResultText(res))
+	}
+	if mock.resolveSecCalls != callsBefore {
+		t.Fatalf("expected 0 ResolveSecret calls when env is invalid, got delta %d", mock.resolveSecCalls-callsBefore)
+	}
+
+	// 3. Providing env WITHOUT secrets or environment still fails the >=1 secret/environment requirement.
+	res, _ = callToolJSON[RunWithSecretsOutput](t, cs, "run_with_secrets", map[string]any{
+		"command": []string{"go", "version"},
+		"env":     map[string]string{"FOO": "bar"},
+	})
+	if !res.IsError || !strings.Contains(toolResultText(res), "at least one secret or environment") {
+		t.Fatalf("expected >=1 secret/environment requirement enforced, got isError=%v text=%q", res.IsError, toolResultText(res))
+	}
+}
+
+func TestBroker_SetupStatus_ShellQuotingOfflineRulesAndSearchHint(t *testing.T) {
+	// 1. quoteShellPath never Go-escapes backslashes on Windows drive or UNC WSL paths.
+	winPath := `E:\dev\agy-1pass`
+	uncPath := `\\wsl.localhost\Ubuntu-24.04\home\user\repo`
+	if got := quoteShellPath(winPath); got != `"E:\dev\agy-1pass"` {
+		t.Fatalf("quoteShellPath(%q) = %q, want %q", winPath, got, `"E:\dev\agy-1pass"`)
+	}
+	if got := quoteShellPath(uncPath); got != `"\\wsl.localhost\Ubuntu-24.04\home\user\repo"` {
+		t.Fatalf("quoteShellPath(%q) = %q, want %q", uncPath, got, `"\\wsl.localhost\Ubuntu-24.04\home\user\repo"`)
+	}
+	if strings.Contains(quoteShellPath(uncPath), `\\\\`) {
+		t.Fatalf("quoteShellPath double-escaped UNC prefix: %q", quoteShellPath(uncPath))
+	}
+
+	tmpDir := t.TempDir()
+	policyPath := filepath.Join(tmpDir, "policy.json")
+	projDir := filepath.Join(tmpDir, "my-repo")
+	if err := os.MkdirAll(projDir, 0o700); err != nil {
+		t.Fatalf("mkdir projDir: %v", err)
+	}
+	if err := policy.SavePolicy(policyPath, &policy.Policy{
+		AuthMode:            policy.AuthModeServiceAccount,
+		AllowedVaults:       []string{"DevVault"},
+		AllowedEnvironments: []string{"agy-test", "agy"},
+	}); err != nil {
+		t.Fatalf("SavePolicy: %v", err)
+	}
+
+	mock := &mockOpClient{
+		vaults:       []opclient.VaultMetadata{{ID: "v-1", Title: "DevVault"}},
+		itemsByVault: map[string][]opclient.ItemMetadata{"v-1": {}},
+	}
+	cs := newTestSession(t, Config{
+		PolicyPath: policyPath,
+		OpClient:   mock,
+	})
+
+	// 2. setup_status shows un-doubled workspace path AND explicit offline allowlist rule names.
+	callRes, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
+		Name:      "setup_status",
+		Arguments: map[string]any{"project_dir": projDir},
+	})
+	if err != nil || callRes.IsError {
+		t.Fatalf("setup_status failed: err=%v isError=%v text=%q", err, callRes != nil && callRes.IsError, toolResultText(callRes))
+	}
+	scBytes, _ := json.Marshal(callRes.StructuredContent)
+	var statusOut SetupStatusOutput
+	if err := json.Unmarshal(scBytes, &statusOut); err != nil {
+		t.Fatalf("unmarshal SetupStatusOutput: %v", err)
+	}
+	wantCmd := `agy-1pass init --workspace "` + projDir + `"`
+	if statusOut.RecommendedInitCommand != wantCmd {
+		t.Fatalf("RecommendedInitCommand = %q, want %q", statusOut.RecommendedInitCommand, wantCmd)
+	}
+	var allowCheck *SetupStatusCheck
+	for i := range statusOut.Checks {
+		if statusOut.Checks[i].ID == "allowlists" {
+			allowCheck = &statusOut.Checks[i]
+			break
+		}
+	}
+	if allowCheck == nil {
+		t.Fatalf("missing allowlists check in setup_status")
+	}
+	wantDetail := "1 vault rule(s) [DevVault], 2 Environment rule(s) [agy-test, agy], 0 host rule(s) in policy.json (global; offline check)."
+	if allowCheck.Detail != wantDetail {
+		t.Fatalf("allowlists check detail = %q, want %q", allowCheck.Detail, wantDetail)
+	}
+
+	// 3. search_secrets returning 0 items when AllowedEnvironments > 0 emits Environment hint with 0 ListEnvironments calls.
+	res, searchOut := callToolJSON[SearchSecretsOutput](t, cs, "search_secrets", map[string]any{
+		"query":       "NONEXISTENT",
+		"project_dir": projDir,
+	})
+	if res.IsError {
+		t.Fatalf("search_secrets failed: %q", toolResultText(res))
+	}
+	wantHint := "No matching Vault items found. Note: search_secrets only searches Vaults; you also have allowlisted 1Password Environment(s) — call list_environments and list_environment_secrets to inspect Environment variable names."
+	if searchOut.Message != wantHint {
+		t.Fatalf("search_secrets empty message = %q, want %q", searchOut.Message, wantHint)
+	}
+	if mock.listEnvsCalls != 0 {
+		t.Fatalf("search_secrets hint must make 0 extra ListEnvironments API calls, got %d", mock.listEnvsCalls)
+	}
+
+	// 4. When AllowedEnvironments is empty, empty search_secrets leaves Message empty.
+	if err := policy.SavePolicy(policyPath, &policy.Policy{
+		AuthMode:      policy.AuthModeServiceAccount,
+		AllowedVaults: []string{"DevVault"},
+	}); err != nil {
+		t.Fatalf("SavePolicy no envs: %v", err)
+	}
+	res, searchOut = callToolJSON[SearchSecretsOutput](t, cs, "search_secrets", map[string]any{
+		"query":       "NONEXISTENT",
+		"project_dir": projDir,
+	})
+	if res.IsError || searchOut.Message != "" {
+		t.Fatalf("expected empty Message when no AllowedEnvironments, got isError=%v msg=%q", res.IsError, searchOut.Message)
+	}
+}

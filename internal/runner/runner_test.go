@@ -140,6 +140,14 @@ func TestHelperProcess(t *testing.T) {
 		fmt.Fprintln(os.Stdout, "CLEAN_ENV")
 		os.Exit(0)
 
+	case "check-extra-env":
+		fmt.Fprintf(os.Stdout, "NONSECRET=%s COLLISION=%s SECRET=%s\n",
+			os.Getenv("NON_SECRET_CFG"),
+			os.Getenv("COLLISION_KEY"),
+			os.Getenv("SECRET_ONLY"),
+		)
+		os.Exit(0)
+
 	default:
 		fmt.Fprintf(os.Stderr, "unknown helper mode: %s\n", mode)
 		os.Exit(2)
@@ -619,5 +627,122 @@ func TestRunDoesNotInheritParentBrokerAuthVars(t *testing.T) {
 	}
 	if res.ExitCode != 0 || !strings.Contains(res.Stdout, "CLEAN_ENV") {
 		t.Fatalf("child inherited sensitive broker env vars: exit=%d stdout=%q stderr=%q", res.ExitCode, res.Stdout, res.Stderr)
+	}
+}
+
+func TestRunExtraEnvPrecedenceScrubIsolationAndAuthBlocking(t *testing.T) {
+	// 1. Blocked 1Password auth/unmasking keys in ExtraEnv MUST fail before exec.
+	for _, blockedKey := range []string{
+		"OP_SERVICE_ACCOUNT_TOKEN",
+		"op_connect_token",
+		"OP_CONNECT_HOST",
+		"OP_RUN_NO_MASKING",
+		"OP_SESSION_MY",
+	} {
+		res, err := Run(context.Background(), RunRequest{
+			Command: helperCommand(t, "check-extra-env"),
+			Env: map[string]string{
+				"GO_WANT_HELPER_PROCESS": "1",
+				"SECRET_ONLY":            "top-secret-val-123",
+			},
+			ExtraEnv: map[string]string{
+				blockedKey: "forbidden",
+			},
+			TimeoutSeconds: 15,
+		})
+		if err == nil || res != nil {
+			t.Fatalf("expected ExtraEnv key %q to be blocked, got res=%+v err=%v", blockedKey, res, err)
+		}
+	}
+
+	// 2. Non-secret ExtraEnv reaches child un-scrubbed; secret Env overrides ExtraEnv on collision and IS scrubbed!
+	const secretCollision = "real-secret-override-98765"
+	const secretOnly = "real-secret-only-54321"
+	const nonSecretVal = "plain-config-visible-value"
+
+	res, err := Run(context.Background(), RunRequest{
+		Command: helperCommand(t, "check-extra-env"),
+		Env: map[string]string{
+			"GO_WANT_HELPER_PROCESS": "1",
+			"COLLISION_KEY":          secretCollision,
+			"SECRET_ONLY":            secretOnly,
+		},
+		ExtraEnv: map[string]string{
+			"NON_SECRET_CFG": nonSecretVal,
+			"COLLISION_KEY":  "extra-should-lose-to-secret",
+		},
+		TimeoutSeconds: 15,
+	})
+	if err != nil {
+		t.Fatalf("Run(check-extra-env) failed: %v", err)
+	}
+	if res.ExitCode != 0 {
+		t.Fatalf("check-extra-env exit=%d stderr=%q", res.ExitCode, res.Stderr)
+	}
+	if !strings.Contains(res.Stdout, "NONSECRET="+nonSecretVal) {
+		t.Fatalf("expected non-secret ExtraEnv value NOT to be scrubbed, got stdout=%q", res.Stdout)
+	}
+	if strings.Contains(res.Stdout, "extra-should-lose-to-secret") {
+		t.Fatalf("expected secret Env to override ExtraEnv on collision, got stdout=%q", res.Stdout)
+	}
+	if strings.Contains(res.Stdout, secretCollision) || strings.Contains(res.Stdout, secretOnly) {
+		t.Fatalf("secret leaked in stdout: %q", res.Stdout)
+	}
+	if strings.Count(res.Stdout, scrub.RedactedPlaceholder) < 2 {
+		t.Fatalf("expected both secret values redacted in stdout, got %q", res.Stdout)
+	}
+}
+
+func TestBuildRunEnv_AutoWSLENVAndPrecedence(t *testing.T) {
+	base := []string{
+		"PATH=C:\\Windows\\System32",
+		"WSLENV=EXISTING_DIR/p:API_KEY/l",
+		"OP_SERVICE_ACCOUNT_TOKEN=ops_strip_me",
+	}
+	extra := map[string]string{
+		"ANSIBLE_CONFIG": "/etc/ansible/ansible.cfg",
+		"WSLENV":         "EXISTING_DIR/p:API_KEY/l:CUSTOM_PATH/p",
+		"SHARED_KEY":     "from-extra",
+	}
+	secrets := map[string]string{
+		"API_KEY":    "secret-api-key",
+		"SHARED_KEY": "from-secret",
+		"DB_PASS":    "secret-db-pass",
+	}
+
+	envToMap := func(env []string) map[string]string {
+		m := make(map[string]string, len(env))
+		for _, kv := range env {
+			if k, v, ok := strings.Cut(kv, "="); ok {
+				m[strings.ToUpper(k)] = v
+			}
+		}
+		return m
+	}
+
+	// 1. Windows + wsl.exe merges <KEY>/u for Env & ExtraEnv (excluding WSLENV itself),
+	// preserving existing WSLENV flags (API_KEY/l NOT clobbered!) and deduplicating case-insensitively!
+	winWSL := envToMap(buildRunEnv(base, extra, secrets, `C:\Windows\System32\wsl.exe`, "windows"))
+	if _, leaked := winWSL["OP_SERVICE_ACCOUNT_TOKEN"]; leaked {
+		t.Fatalf("OP_SERVICE_ACCOUNT_TOKEN leaked")
+	}
+	if winWSL["SHARED_KEY"] != "from-secret" {
+		t.Fatalf("expected secret override on SHARED_KEY, got %q", winWSL["SHARED_KEY"])
+	}
+	wantWSLENV := "EXISTING_DIR/p:API_KEY/l:CUSTOM_PATH/p:ANSIBLE_CONFIG/u:DB_PASS/u:SHARED_KEY/u"
+	if winWSL["WSLENV"] != wantWSLENV {
+		t.Fatalf("WSLENV = %q, want %q", winWSL["WSLENV"], wantWSLENV)
+	}
+
+	// 2. Windows + non-wsl command does NOT modify WSLENV.
+	winGo := envToMap(buildRunEnv([]string{"PATH=C:\\Go\\bin"}, map[string]string{"FOO": "1"}, map[string]string{"BAR": "2"}, "go.exe", "windows"))
+	if _, exists := winGo["WSLENV"]; exists {
+		t.Fatalf("non-wsl Windows command should not set WSLENV, got %q", winGo["WSLENV"])
+	}
+
+	// 3. Linux + wsl command does NOT set WSLENV.
+	linuxWSL := envToMap(buildRunEnv([]string{"PATH=/usr/bin"}, map[string]string{"FOO": "1"}, map[string]string{"BAR": "2"}, "wsl", "linux"))
+	if _, exists := linuxWSL["WSLENV"]; exists {
+		t.Fatalf("non-Windows OS should not set WSLENV, got %q", linuxWSL["WSLENV"])
 	}
 }

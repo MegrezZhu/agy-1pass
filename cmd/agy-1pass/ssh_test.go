@@ -8,6 +8,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -1356,5 +1357,197 @@ func TestCLI_SSHRun_ServiceAccountHostFilterAndDesktopPassthrough(t *testing.T) 
 	}
 	if len(offeredFPs) != 1 || offeredFPs[0] != fpUbuntu {
 		t.Fatalf("sa ssh run --host ubuntu expected ONLY Ubuntu Key (%s), got %v (github=%s)", fpUbuntu, offeredFPs, fpGH)
+	}
+}
+
+func TestCLI_SSHAgentStdio_ServiceAccountHostFilterAndDesktopProxy(t *testing.T) {
+	tmpDir := t.TempDir()
+	policyPath := filepath.Join(tmpDir, "policy.json")
+	kr := newMemKeyring()
+	if err := tokenstore.New(policyPath, kr).Set("ops_agent_stdio_token_1234567890"); err != nil {
+		t.Fatalf("store.Set: %v", err)
+	}
+
+	pubGH, fpGH, privGH := makeCLITestEd25519(t)
+	pubUbuntu, fpUbuntu, privUbuntu := makeCLITestEd25519(t)
+	if err := sshagent.SaveCache(sshagent.CachePath(policyPath), &sshagent.Cache{
+		Version:   sshagent.CacheVersion,
+		UpdatedAt: time.Now().UTC(),
+		Entries: []sshagent.CacheEntry{
+			{
+				PublicKey:  pubGH,
+				VaultID:    "v-dev",
+				VaultTitle: "Dev",
+				ItemID:     "i-gh",
+				ItemTitle:  "GitHub Key",
+				OpRef:      "op://v-dev/i-gh/private_key?ssh-format=openssh",
+			},
+			{
+				PublicKey:  pubUbuntu,
+				VaultID:    "v-dev",
+				VaultTitle: "Dev",
+				ItemID:     "i-ubuntu",
+				ItemTitle:  "Ubuntu Key",
+				OpRef:      "op://v-dev/i-ubuntu/private_key?ssh-format=openssh",
+			},
+		},
+	}); err != nil {
+		t.Fatalf("SaveCache: %v", err)
+	}
+
+	// 1. Unexpected trailing positional argument rejected cleanly to stderr with zero stdout.
+	{
+		var stdout, stderr bytes.Buffer
+		code := runWithDeps([]string{"ssh", "agent-stdio", "--policy", policyPath, "extra-arg"}, strings.NewReader(""), &stdout, &stderr, cliDeps{})
+		if code != 2 || stdout.Len() != 0 || !strings.Contains(stderr.String(), "unexpected argument") {
+			t.Fatalf("expected exit 2 and zero stdout on extra arg, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+		}
+	}
+
+	// 2. Service-account mode with --host ubuntu: real SSH agent protocol over stdio pipes!
+	// List() makes 0 ResolveSecret calls and returns ONLY Ubuntu Key; Sign() makes 1 ResolveSecret call and verifies!
+	if err := policy.SavePolicy(policyPath, &policy.Policy{
+		AuthMode:      policy.AuthModeServiceAccount,
+		AllowedVaults: []string{"Dev"},
+		SSHHostKeys: map[string]string{
+			"ubuntu": "Ubuntu Key",
+		},
+	}); err != nil {
+		t.Fatalf("SavePolicy sa: %v", err)
+	}
+
+	mockClient := &cliMockOpClient{
+		vaults: []opclient.VaultMetadata{{ID: "v-dev", Title: "Dev"}},
+		resolvedSecrets: map[string]string{
+			"op://v-dev/i-gh/private_key?ssh-format=openssh":     privGH,
+			"op://v-dev/i-ubuntu/private_key?ssh-format=openssh": privUbuntu,
+		},
+	}
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	var stderr bytes.Buffer
+	exitCh := make(chan int, 1)
+	go func() {
+		deps := cliDeps{
+			keyring:     kr,
+			newOpClient: func(_ string, _ tokenstore.Keyring) opclient.Client { return mockClient },
+			getenv:      func(string) string { return "" },
+		}
+		code := runWithDeps([]string{"ssh", "agent-stdio", "--policy", policyPath, "--host", "ubuntu"}, inR, outW, &stderr, deps)
+		_ = outW.Close()
+		exitCh <- code
+	}()
+
+	agClient := agent.NewClient(stdioReadWriter{r: outR, w: inW})
+	keys, err := agClient.List()
+	if err != nil {
+		t.Fatalf("agent-stdio List(): %v (stderr=%q)", err, stderr.String())
+	}
+	if len(keys) != 1 {
+		t.Fatalf("expected 1 host-scoped key, got %d", len(keys))
+	}
+	listedPub, err := ssh.ParsePublicKey(keys[0].Marshal())
+	if err != nil {
+		t.Fatalf("ssh.ParsePublicKey: %v", err)
+	}
+	if gotFP := ssh.FingerprintSHA256(listedPub); gotFP != fpUbuntu {
+		t.Fatalf("agent-stdio --host ubuntu returned %s, want %s (github=%s)", gotFP, fpUbuntu, fpGH)
+	}
+	if mockClient.resolveCalls != 0 {
+		t.Fatalf("expected 0 ResolveSecret calls on List(), got %d", mockClient.resolveCalls)
+	}
+
+	payload := []byte("ssh-agent-stdio-sign-payload")
+	sig, err := agClient.Sign(keys[0], payload)
+	if err != nil {
+		t.Fatalf("agent-stdio Sign(): %v", err)
+	}
+	if err := listedPub.Verify(payload, sig); err != nil {
+		t.Fatalf("signature verification failed: %v", err)
+	}
+	if mockClient.resolveCalls != 1 {
+		t.Fatalf("expected exactly 1 ResolveSecret call after Sign(), got %d", mockClient.resolveCalls)
+	}
+
+	_ = inW.Close()
+	if code := <-exitCh; code != 0 {
+		t.Fatalf("expected clean exit 0 on EOF, got %d (stderr=%q)", code, stderr.String())
+	}
+	_ = outR.Close()
+	if stderr.Len() != 0 {
+		t.Fatalf("expected empty stderr on clean SA agent-stdio run, got %q", stderr.String())
+	}
+
+	// 3. Desktop mode: proxies frames cleanly to dialed desktop agent conn and exits 0 on EOF.
+	if err := policy.SavePolicy(policyPath, &policy.Policy{
+		AuthMode:       policy.AuthModeDesktop,
+		DefaultAccount: "Alice",
+		AllowedVaults:  []string{"Dev"},
+	}); err != nil {
+		t.Fatalf("SavePolicy desktop: %v", err)
+	}
+
+	upstreamKeyring := agent.NewKeyring()
+	rawKey, err := ssh.ParseRawPrivateKey([]byte(privGH))
+	if err != nil {
+		t.Fatalf("ParseRawPrivateKey: %v", err)
+	}
+	if err := upstreamKeyring.Add(agent.AddedKey{PrivateKey: rawKey, Comment: "Desktop Key"}); err != nil {
+		t.Fatalf("upstreamKeyring.Add: %v", err)
+	}
+
+	clientSide, serverSide := net.Pipe()
+	go func() {
+		defer func() { _ = serverSide.Close() }()
+		_ = agent.ServeAgent(upstreamKeyring, serverSide)
+	}()
+
+	dInR, dInW := io.Pipe()
+	dOutR, dOutW := io.Pipe()
+	var dStderr bytes.Buffer
+	dExitCh := make(chan int, 1)
+	go func() {
+		deps := cliDeps{
+			keyring: kr,
+			getenv:  func(string) string { return "" },
+			dialDesktopAgent: func(_ context.Context) (net.Conn, error) {
+				return clientSide, nil
+			},
+		}
+		code := runWithDeps([]string{"ssh", "agent-stdio", "--policy", policyPath}, dInR, dOutW, &dStderr, deps)
+		_ = dOutW.Close()
+		dExitCh <- code
+	}()
+
+	dClient := agent.NewClient(stdioReadWriter{r: dOutR, w: dInW})
+	dKeys, err := dClient.List()
+	if err != nil {
+		t.Fatalf("desktop agent-stdio List(): %v (stderr=%q)", err, dStderr.String())
+	}
+	if len(dKeys) != 1 {
+		t.Fatalf("expected 1 desktop key, got %d", len(dKeys))
+	}
+	dPub, err := ssh.ParsePublicKey(dKeys[0].Marshal())
+	if err != nil {
+		t.Fatalf("ParsePublicKey desktop: %v", err)
+	}
+	if ssh.FingerprintSHA256(dPub) != fpGH {
+		t.Fatalf("desktop agent-stdio key mismatch: got %s want %s", ssh.FingerprintSHA256(dPub), fpGH)
+	}
+	dSig, err := dClient.Sign(dKeys[0], payload)
+	if err != nil {
+		t.Fatalf("desktop agent-stdio Sign(): %v", err)
+	}
+	if err := dPub.Verify(payload, dSig); err != nil {
+		t.Fatalf("desktop signature verification failed: %v", err)
+	}
+	_ = dInW.Close()
+	if code := <-dExitCh; code != 0 {
+		t.Fatalf("expected desktop agent-stdio exit 0 on EOF, got %d (stderr=%q)", code, dStderr.String())
+	}
+	_ = dOutR.Close()
+	if dStderr.Len() != 0 {
+		t.Fatalf("expected empty stderr on clean desktop agent-stdio run, got %q", dStderr.String())
 	}
 }

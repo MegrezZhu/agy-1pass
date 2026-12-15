@@ -69,15 +69,17 @@ Use `authenticated_http` whenever calling a third-party REST/GraphQL/JSON API:
 
 Use `run_with_secrets` when a local binary or test runner needs secrets via environment variables (also the recommended Environment runner on native Windows):
 
-- **Arguments:** `{command: [...], dir, secrets: [...], environment, project_dir, timeout_seconds}`.
+- **Arguments:** `{command: [...], dir, secrets: [...], environment, env: {...}, project_dir, timeout_seconds}`.
 - **Required secrets/environment:** Must specify **at least one non-empty `secrets` entry or `environment`** (use `run_command` for commands that need no secrets).
-- Pass `command` as an argv array (e.g., `["go", "test", "./..."]` or `["pytest", "tests/integration"]`). `run_with_secrets` executes directly with **no shell wrapper**, blocks env-dumping commands (`env`, `printenv`, `set`, `op read`, `--reveal`, etc.), and strips inherited parent broker auth vars (`OP_SERVICE_ACCOUNT_TOKEN`, `OP_CONNECT_TOKEN`, `OP_CONNECT_HOST`, `OP_RUN_NO_MASKING`, `OP_SESSION_*`).
+- Pass `command` as an argv array (e.g., `["go", "test", "./..."]`, `["pytest", "tests/integration"]`, or `["wsl.exe", "-e", "bash", "-lc", "..."]`). `run_with_secrets` executes directly with **no shell wrapper**, blocks env-dumping commands (`env`, `printenv`, `set`, `op read`, `--reveal`, etc.), and strips inherited parent broker auth vars (`OP_SERVICE_ACCOUNT_TOKEN`, `OP_CONNECT_TOKEN`, `OP_CONNECT_HOST`, `OP_RUN_NO_MASKING`, `OP_SESSION_*`).
 - **`secrets` accepts 4 entry formats:**
   - `ALIAS` (declared in `agy-1pass.json`; sets env var `ALIAS`)
   - `op://<vault>/<item>/<field>` (derives an uppercase env var name from `<field>`)
   - `NAME=ALIAS` (sets explicit env var `NAME` from manifest `ALIAS`)
   - `NAME=op://<vault>/<item>/<field>` (sets explicit env var `NAME` from an allowlisted `op://` ref)
 - `environment` accepts an allowlisted Environment ID or name.
+- **Optional non-secret `env` map:** Pass non-secret runtime environment variables (e.g., `{"ANSIBLE_HOST_KEY_CHECKING": "True"}`) alongside secrets. `OP_*` auth vars are blocked in `env`, resolved secrets always take precedence on key collision, and non-secret `env` values are not added to the secret scrubber.
+- **Automatic Windows → WSL forwarding (`WSLENV`):** On Windows, when `command[0]` is `wsl` or `wsl.exe`, `run_with_secrets` automatically merges `<KEY>/u` into `WSLENV` for every injected secret and `env` key (preserving existing `WSLENV` entries/flags) so Linux processes inside WSL receive them directly — no scratch wrapper scripts needed!
 - Default timeout 60s (max 300s); `stdout` and `stderr` are each capped at 256 KiB and multi-encoding scrubbed (secrets ≥ 4 bytes).
 - **Honest scope note:** Code inside the child process can still read its own environment during execution, so prefer `authenticated_http` for single API requests and run only trusted commands/test targets.
 

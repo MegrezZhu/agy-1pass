@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""Ephemeral WSL SSH_AUTH_SOCK bridge backed by `agy-1pass.exe ssh agent-stdio`."""
+
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+
+USAGE = (
+    "Usage: agy-1pass-wsl [--host <host>] [--policy <path>] [--workspace <dir>] "
+    "[--agy-bin <path>] [--] <command> [args...]"
+)
+
+
+def _strip_op_auth_env(base_env):
+    clean = {}
+    for k, v in base_env.items():
+        u = k.upper()
+        if (
+            u in ("OP_SERVICE_ACCOUNT_TOKEN", "OP_CONNECT_TOKEN", "OP_CONNECT_HOST", "OP_RUN_NO_MASKING")
+            or u.startswith("OP_SESSION_")
+        ):
+            continue
+        clean[k] = v
+    return clean
+
+
+def _find_agy_bin(explicit):
+    if explicit:
+        return explicit
+    env_bin = os.environ.get("AGY_1PASS_BIN", "").strip()
+    if env_bin:
+        return env_bin
+    for name in ("agy-1pass.exe", "agy-1pass"):
+        found = shutil.which(name)
+        if found:
+            return found
+    cmd_exe = shutil.which("cmd.exe")
+    wslpath = shutil.which("wslpath")
+    if cmd_exe and wslpath:
+        try:
+            cwd = "/mnt/c" if os.path.isdir("/mnt/c") else None
+            win_home = subprocess.check_output(
+                [cmd_exe, "/c", "echo", "%USERPROFILE%"],
+                cwd=cwd,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=5,
+            ).strip()
+            if win_home and "%" not in win_home:
+                posix_home = subprocess.check_output(
+                    [wslpath, "-u", win_home],
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    timeout=5,
+                ).strip()
+                candidate = os.path.join(posix_home, "go", "bin", "agy-1pass.exe")
+                if os.path.isfile(candidate):
+                    return candidate
+        except Exception:
+            pass
+    return None
+
+
+def _parse_args(argv):
+    host = policy_path = workspace = agy_bin = None
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--":
+            i += 1
+            break
+        if a in ("-h", "--help"):
+            print(USAGE, file=sys.stderr)
+            sys.exit(0)
+        matched = False
+        for flag, attr in (
+            ("--host", "host"),
+            ("--policy", "policy"),
+            ("--workspace", "workspace"),
+            ("--agy-bin", "agy_bin"),
+        ):
+            if a == flag:
+                if i + 1 >= len(argv) or not argv[i + 1].strip():
+                    print(f"agy-1pass-wsl error: {flag} requires a value", file=sys.stderr)
+                    sys.exit(2)
+                val = argv[i + 1].strip()
+                i += 2
+                matched = True
+            elif a.startswith(flag + "="):
+                val = a.split("=", 1)[1].strip()
+                if not val:
+                    print(f"agy-1pass-wsl error: {flag} requires a non-empty value", file=sys.stderr)
+                    sys.exit(2)
+                i += 1
+                matched = True
+            else:
+                continue
+            if attr == "host":
+                host = val
+            elif attr == "policy":
+                policy_path = val
+            elif attr == "workspace":
+                workspace = val
+            elif attr == "agy_bin":
+                agy_bin = val
+            break
+        if not matched:
+            break
+    return host, policy_path, workspace, agy_bin, argv[i:]
+
+
+def _bridge_client(conn, agent_cmd):
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            agent_cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+        )
+
+        def sock_to_proc():
+            try:
+                while True:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    proc.stdin.write(chunk)
+                    proc.stdin.flush()
+            except OSError:
+                pass
+            finally:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+
+        t = threading.Thread(target=sock_to_proc, daemon=True)
+        t.start()
+        out_fd = proc.stdout.fileno()
+        try:
+            while True:
+                chunk = os.read(out_fd, 65536)
+                if not chunk:
+                    break
+                conn.sendall(chunk)
+        except OSError:
+            pass
+        try:
+            conn.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+        t.join(timeout=2)
+    except Exception as exc:
+        print(f"agy-1pass-wsl bridge error: {exc}", file=sys.stderr)
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+        if proc is not None:
+            try:
+                if proc.stdout:
+                    proc.stdout.close()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+
+
+def main():
+    host, policy_path, workspace, agy_bin_arg, cmd = _parse_args(sys.argv[1:])
+    if not cmd:
+        print(USAGE, file=sys.stderr)
+        return 2
+
+    agy_bin = _find_agy_bin(agy_bin_arg)
+    if not agy_bin:
+        print(
+            "agy-1pass-wsl error: could not locate agy-1pass.exe (set AGY_1PASS_BIN, pass --agy-bin, or add agy-1pass.exe to PATH)",
+            file=sys.stderr,
+        )
+        return 1
+
+    agent_cmd = [agy_bin, "ssh", "agent-stdio"]
+    if policy_path:
+        agent_cmd.extend(["--policy", policy_path])
+    if workspace:
+        agent_cmd.extend(["--workspace", workspace])
+    if host:
+        agent_cmd.extend(["--host", host])
+
+    tmp_dir = tempfile.mkdtemp(prefix="agy-1pass-wsl-")
+    os.chmod(tmp_dir, 0o700)
+    sock_path = os.path.join(tmp_dir, "agent.sock")
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    stop_event = threading.Event()
+
+    try:
+        srv.bind(sock_path)
+        os.chmod(sock_path, 0o600)
+        srv.listen(16)
+
+        def accept_loop():
+            while not stop_event.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except OSError:
+                    break
+                threading.Thread(target=_bridge_client, args=(conn, agent_cmd), daemon=True).start()
+
+        threading.Thread(target=accept_loop, daemon=True).start()
+
+        child_env = _strip_op_auth_env(os.environ)
+        child_env["SSH_AUTH_SOCK"] = sock_path
+        try:
+            res = subprocess.run(cmd, env=child_env)
+            return res.returncode
+        except FileNotFoundError:
+            print(f"agy-1pass-wsl error: command not found: {cmd[0]}", file=sys.stderr)
+            return 127
+        except KeyboardInterrupt:
+            return 130
+    finally:
+        stop_event.set()
+        try:
+            srv.close()
+        except OSError:
+            pass
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

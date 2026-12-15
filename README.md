@@ -82,7 +82,7 @@ Commit a non-secret `agy-1pass.json` at your repo root (see [`examples/agy-1pass
 }
 ```
 
-Then let Antigravity call `authenticated_http` with `Authorization: Bearer {{OPENAI_API_KEY}}` (strongest boundary — secret never enters the LLM or any child process) or `run_with_secrets` for local test suites (`["go", "test", "./..."]`) with zero `.env` files on disk.
+Then let Antigravity call `authenticated_http` (`Authorization: Bearer {{OPENAI_API_KEY}}`, strongest boundary) or `run_with_secrets` for local/WSL commands (supports optional non-secret `env` and automatic Windows → WSL `WSLENV` forwarding) with zero `.env` files on disk.
 
 > `allowedHosts` in `agy-1pass.json` is informational only — every vault, Environment, and egress host must be approved in your out-of-workspace `policy.json` (see [`examples/policy.example.json`](examples/policy.example.json)).
 
@@ -119,7 +119,7 @@ git config user.signingkey "key::ssh-ed25519 AAAA..."              # copy public
 git config commit.gpgsign true
 ```
 
-The public-key cache self-heals automatically (24h soft TTL + auto-refresh on auth/signing misses), Windows `agy-1pass.exe -Y` natively translates WSL POSIX paths (`gpg.ssh.program "/mnt/c/.../agy-1pass.exe"`), and `agy-1pass policy set-ssh-host <host> <key>` pins keys per SSH host — see [docs/ssh-git.md](docs/ssh-git.md).
+The public-key cache self-heals automatically (24h soft TTL + auto-refresh on auth/signing misses), `agy-1pass policy set-ssh-host <host> <key>` pins keys per SSH host, and WSL supports both direct Windows `agy-1pass.exe -Y` signing and a universal Linux `SSH_AUTH_SOCK` bridge (`scripts/agy-1pass-wsl` + `agy-1pass ssh agent-stdio` for `ansible-playbook`, `rsync`, `ssh`, etc.) — see [docs/ssh-git.md](docs/ssh-git.md).
 
 ## Guides & Reference
 

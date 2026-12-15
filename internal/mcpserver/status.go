@@ -208,7 +208,7 @@ func (b *Broker) handleSetupStatus(ctx context.Context, req *mcp.CallToolRequest
 
 	recommendedCmd := "agy-1pass init"
 	if targetDir != "" {
-		recommendedCmd = fmt.Sprintf("agy-1pass init --workspace %q", targetDir)
+		recommendedCmd = fmt.Sprintf("agy-1pass init --workspace %s", quoteShellPath(targetDir))
 	}
 
 	checks := make([]SetupStatusCheck, 0, 6)
@@ -267,7 +267,13 @@ func (b *Broker) handleSetupStatus(ctx context.Context, req *mcp.CallToolRequest
 			ID:     "allowlists",
 			Label:  "Vault & Environment allowlists",
 			Status: "pass",
-			Detail: fmt.Sprintf("%d vault(s), %d Environment(s), %d host rule(s) active (%s).", len(effPol.AllowedVaults), len(effPol.AllowedEnvironments), len(effPol.AllowedHosts), scopeLabel),
+			Detail: fmt.Sprintf(
+				"%s, %s, %d host rule(s) in policy.json (%s; offline check).",
+				formatPolicyRuleSummary(effPol.AllowedVaults, "vault"),
+				formatPolicyRuleSummary(effPol.AllowedEnvironments, "Environment"),
+				len(effPol.AllowedHosts),
+				scopeLabel,
+			),
 		})
 	} else {
 		checks = append(checks, SetupStatusCheck{
@@ -414,4 +420,17 @@ func (b *Broker) handleSetupStatus(ctx context.Context, req *mcp.CallToolRequest
 func regularFileExists(path string) bool {
 	info, err := os.Stat(path)
 	return err == nil && !info.IsDir()
+}
+
+// quoteShellPath wraps a path in double quotes without Go %q backslash doubling
+// so Windows paths (E:\dev\agy-1pass) and UNC paths (\\wsl.localhost\...) copy-paste cleanly.
+func quoteShellPath(p string) string {
+	return `"` + strings.ReplaceAll(p, `"`, `\"`) + `"`
+}
+
+func formatPolicyRuleSummary(rules []string, noun string) string {
+	if len(rules) == 0 {
+		return fmt.Sprintf("0 %s rule(s)", noun)
+	}
+	return fmt.Sprintf("%d %s rule(s) [%s]", len(rules), noun, strings.Join(rules, ", "))
 }

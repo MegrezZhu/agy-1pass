@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/agent"
 
 	"agy-1pass/internal/opclient"
 	"agy-1pass/internal/policy"
@@ -27,14 +29,17 @@ import (
 	"agy-1pass/internal/tokenstore"
 )
 
-const maxSSHRetryStderrCaptureBytes = 64 * 1024
+const (
+	maxSSHRetryStderrCaptureBytes = 64 * 1024
+	maxSSHAgentFrameBytes         = 16 << 20 // 16 MiB, matches x/crypto/ssh/agent
+)
 
 type passthroughMatch struct {
 	matched        bool
 	explicitPolicy string
 	workspaceDir   string
 	hostOverride   string
-	subcmd         string // "-Y", "ssh-exec", "ssh-sign", "ssh-run", "scp", "sftp"
+	subcmd         string // "-Y", "ssh-exec", "ssh-sign", "ssh-run", "ssh-agent-stdio", "scp", "sftp"
 	rest           []string
 	err            error
 }
@@ -151,6 +156,20 @@ func matchPassthroughSubcommand(args []string) passthroughMatch {
 				workspaceDir:   w,
 				hostOverride:   host,
 				subcmd:         "ssh-run",
+				rest:           rest,
+				err:            err,
+			}
+		case "agent-stdio":
+			p, w, host, rest, err := consumeLeadingPassthroughFlags(args[j+1:], sshPolicy, sshWorkspace, true)
+			if err == nil && len(rest) > 0 {
+				err = fmt.Errorf("unexpected argument %q for ssh agent-stdio", rest[0])
+			}
+			return passthroughMatch{
+				matched:        true,
+				explicitPolicy: p,
+				workspaceDir:   w,
+				hostOverride:   host,
+				subcmd:         "ssh-agent-stdio",
 				rest:           rest,
 				err:            err,
 			}
@@ -304,7 +323,7 @@ func effectivePolicyForDir(pol *policy.Policy, workspaceDir string) (*policy.Pol
 func runSSH(args []string, explicitPolicy, workspaceDir string, stdout, stderr io.Writer, deps cliDeps) error {
 	if len(args) == 0 {
 		printSSHUsage(stderr)
-		return errors.New("missing ssh subcommand (expected exec, run, sign, list, or refresh)")
+		return errors.New("missing ssh subcommand (expected exec, run, agent-stdio, sign, list, or refresh)")
 	}
 
 	policyPath, _ := policy.ResolvePolicyPath(explicitPolicy)
@@ -671,6 +690,168 @@ func runSSHRun(cmdArgs []string, explicitPolicy, workspaceDir, hostOverride stri
 			authStatus.EffectiveBackend, authStatus.AuthMode,
 		)
 		return 1
+	}
+}
+
+type stdioReadWriter struct {
+	r io.Reader
+	w io.Writer
+}
+
+func (s stdioReadWriter) Read(p []byte) (int, error) {
+	return s.r.Read(p)
+}
+
+func (s stdioReadWriter) Write(p []byte) (int, error) {
+	return s.w.Write(p)
+}
+
+// runSSHAgentStdio speaks the binary OpenSSH agent protocol directly over stdin/stdout.
+// SECURITY & PROTOCOL INVARIANT: NEVER writes logs, hints, or text to stdout (only stderr).
+func runSSHAgentStdio(explicitPolicy, workspaceDir, hostOverride string, stdin io.Reader, stdout, stderr io.Writer, deps cliDeps) int {
+	policyPath, _ := policy.ResolvePolicyPath(explicitPolicy)
+	pol, err := policy.LoadPolicy(policyPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "agy-1pass ssh agent-stdio error: failed to load policy %q (fail-closed): %v\n", policyPath, err)
+		return 1
+	}
+
+	getenv := deps.getenv
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	authStatus := opclient.InspectAuthStatus(pol, tokenstore.New(policyPath, deps.keyring).Exists(), getenv)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	switch authStatus.EffectiveBackend {
+	case "desktop":
+		dialFn := deps.dialDesktopAgent
+		if dialFn == nil {
+			dialFn = dialDesktopSSHAgent
+		}
+		conn, err := dialFn(ctx)
+		if err != nil {
+			fmt.Fprintf(stderr, "agy-1pass ssh agent-stdio error: %v\n", err)
+			return 1
+		}
+		defer func() { _ = conn.Close() }()
+
+		if err := proxySSHAgentFrames(ctx, conn, stdin, stdout); err != nil {
+			fmt.Fprintf(stderr, "agy-1pass ssh agent-stdio error: %v\n", err)
+			return 1
+		}
+		return 0
+
+	case "service-account":
+		effPol, _, err := effectivePolicyForDir(pol, workspaceDir)
+		if err != nil {
+			fmt.Fprintf(stderr, "agy-1pass ssh agent-stdio error: %v\n", err)
+			return 1
+		}
+		if len(effPol.AllowedVaults) == 0 {
+			fmt.Fprintf(stderr, "agy-1pass ssh agent-stdio error: %v: run `agy-1pass policy allow-vault \"<vault>\"` (or `--workspace <dir>`)\n", sshagent.ErrNoAllowedVaults)
+			return 1
+		}
+
+		cachePath := sshagent.CachePath(policyPath)
+		client := makeOpClient(policyPath, deps)
+
+		keyFilter := ""
+		if targetHost := normalizeSSHDestinationHost(hostOverride); targetHost != "" {
+			keyFilter, _ = effPol.ResolveSSHHostKey(targetHost)
+		}
+
+		refreshedThisRun := false
+		cacheInfo, infoErr := sshagent.CacheInfo(policyPath, effPol)
+		if infoErr != nil || cacheInfo == nil || !cacheInfo.Exists || cacheInfo.Stale || len(cacheInfo.Entries) == 0 {
+			rCtx, rCancel := context.WithTimeout(ctx, 60*time.Second)
+			_, rErr := sshagent.RefreshCache(rCtx, cachePath, client, effPol)
+			rCancel()
+			if rErr != nil {
+				fmt.Fprintf(stderr, "agy-1pass ssh agent-stdio error: refresh SSH public-key cache: %v\n", rErr)
+				return 1
+			}
+			refreshedThisRun = true
+		}
+
+		ag, err := sshagent.NewAgent(ctx, sshagent.AgentConfig{
+			CachePath:        cachePath,
+			Client:           client,
+			Policy:           effPol,
+			KeyFilter:        keyFilter,
+			AlreadyRefreshed: refreshedThisRun,
+		})
+		if err != nil {
+			fmt.Fprintf(stderr, "agy-1pass ssh agent-stdio error: %v\n", err)
+			return 1
+		}
+
+		if err := agent.ServeAgent(ag, stdioReadWriter{r: stdin, w: stdout}); err != nil && !errors.Is(err, io.EOF) {
+			fmt.Fprintf(stderr, "agy-1pass ssh agent-stdio error: %v\n", err)
+			return 1
+		}
+		return 0
+
+	default:
+		fmt.Fprintf(stderr,
+			"agy-1pass ssh agent-stdio error: 1Password authentication is %s (authMode=%q); run `agy-1pass auth set-service-account` or `agy-1pass policy set-account`\n",
+			authStatus.EffectiveBackend, authStatus.AuthMode,
+		)
+		return 1
+	}
+}
+
+// proxySSHAgentFrames proxies length-prefixed OpenSSH agent messages strictly one
+// request/response frame pair at a time, avoiding named-pipe half-close hangs on Windows.
+func proxySSHAgentFrames(ctx context.Context, conn net.Conn, stdin io.Reader, stdout io.Writer) error {
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = conn.Close()
+		case <-done:
+		}
+	}()
+
+	var hdr [4]byte
+	for {
+		if _, err := io.ReadFull(stdin, hdr[:]); err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return fmt.Errorf("read agent request length: %w", err)
+		}
+		reqLen := binary.BigEndian.Uint32(hdr[:])
+		if reqLen == 0 || reqLen > maxSSHAgentFrameBytes {
+			return fmt.Errorf("invalid agent request frame length: %d", reqLen)
+		}
+		reqBuf := make([]byte, 4+reqLen)
+		copy(reqBuf[:4], hdr[:])
+		if _, err := io.ReadFull(stdin, reqBuf[4:]); err != nil {
+			return fmt.Errorf("read agent request body: %w", err)
+		}
+		if _, err := conn.Write(reqBuf); err != nil {
+			return fmt.Errorf("forward request to desktop SSH agent: %w", err)
+		}
+
+		if _, err := io.ReadFull(conn, hdr[:]); err != nil {
+			return fmt.Errorf("read desktop SSH agent response length: %w", err)
+		}
+		respLen := binary.BigEndian.Uint32(hdr[:])
+		if respLen == 0 || respLen > maxSSHAgentFrameBytes {
+			return fmt.Errorf("invalid desktop SSH agent response length: %d", respLen)
+		}
+		respBuf := make([]byte, 4+respLen)
+		copy(respBuf[:4], hdr[:])
+		if _, err := io.ReadFull(conn, respBuf[4:]); err != nil {
+			return fmt.Errorf("read desktop SSH agent response body: %w", err)
+		}
+		if _, err := stdout.Write(respBuf); err != nil {
+			return fmt.Errorf("write agent response to stdout: %w", err)
+		}
 	}
 }
 
@@ -1258,6 +1439,7 @@ func printSSHUsage(w io.Writer) {
   agy-1pass ssh [--policy <path>] [--workspace <dir>] refresh
   agy-1pass ssh exec [--policy <path>] [--workspace <dir>] [--] <ssh-args...>
   agy-1pass ssh run [--policy <path>] [--workspace <dir>] [--host <host>] [--] <cmd> [args...]
+  agy-1pass ssh agent-stdio [--policy <path>] [--workspace <dir>] [--host <host>]
   agy-1pass ssh sign [--policy <path>] [--workspace <dir>] [--] -Y <ssh-keygen-args...>
   agy-1pass -Y <ssh-keygen-args...>
   agy-1pass scp [--policy <path>] [--workspace <dir>] [--] <scp-args...>

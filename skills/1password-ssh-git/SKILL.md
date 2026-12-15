@@ -106,9 +106,25 @@ git config commit.gpgsign true
 
 ### 5. WSL Usage (Windows Subsystem for Linux)
 
-On Windows + WSL, **reusing the Windows `agy-1pass.exe` binary from WSL** is strongly recommended over installing a separate Linux binary: it shares your single Windows Credential Manager keyring, single `policy.json`, single `ssh-pubkey-cache.json`, and seamless `desktop` mode fallback (`op-ssh-sign-wsl.exe` when available).
+On Windows + WSL, **reusing the Windows `agy-1pass.exe` binary from WSL** is strongly recommended over installing a separate Linux binary: it shares your single Windows Credential Manager keyring, single `policy.json`, single `ssh-pubkey-cache.json`, and seamless `desktop` mode fallback.
 
-Windows `agy-1pass.exe -Y` automatically translates WSL POSIX paths (`/tmp/...`, `/home/...`, `/mnt/<drive>/...`) for `-f`, `-s`, and payload files so commit signing works natively from inside WSL:
+#### Universal WSL `SSH_AUTH_SOCK` Bridge (`agy-1pass ssh agent-stdio` + `scripts/agy-1pass-wsl`)
+
+For **any** unmodified Linux SSH tool inside WSL (`ssh`, `scp`, `sftp`, `rsync`, `ansible-playbook`, `sshfs`, `terraform`, `docker -H ssh://`, `git`) — including native Linux `ControlMaster` multiplexing — use `scripts/agy-1pass-wsl` (a zero-dependency Python 3 stdlib wrapper backed by `agy-1pass.exe ssh agent-stdio`):
+
+- `agy-1pass.exe ssh agent-stdio [--host <host>]` speaks the binary SSH-agent protocol over `stdin`/`stdout` (serving the lazy `service-account` agent or proxying Windows `\\.\pipe\openssh-ssh-agent` in `desktop` mode).
+- `scripts/agy-1pass-wsl` creates an ephemeral `0700` temp directory + `0600` Linux `AF_UNIX` `SSH_AUTH_SOCK`, strips `OP_SERVICE_ACCOUNT_TOKEN` / `OP_CONNECT_*` / `OP_SESSION_*`, runs `<command> [args...]` directly (no shell wrapper, no `socat`/`npiperelay.exe`, no persistent daemon), and cleans up on exit:
+
+```bash
+# Run any Linux SSH tool natively inside WSL with ephemeral SSH_AUTH_SOCK
+agy-1pass-wsl -- ansible-playbook site.yml
+agy-1pass-wsl --host github.com -- ssh -o BatchMode=yes -T git@github.com
+agy-1pass-wsl -- rsync -avz ./dist/ ubuntu:/srv/app/
+```
+
+#### Direct WSL Git Config (`core.sshCommand` + `gpg.ssh.program`)
+
+Windows `agy-1pass.exe -Y` also automatically translates WSL POSIX paths (`/tmp/...`, `/home/...`, `/mnt/<drive>/...`) for `-f`, `-s`, and payload files (and prefers `op-ssh-sign-wsl.exe` in `desktop` mode) so Git commit signing and push work directly from WSL without any wrapper:
 
 ```bash
 git config core.sshCommand "/mnt/c/Users/<you>/go/bin/agy-1pass.exe ssh exec"

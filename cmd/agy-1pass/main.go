@@ -54,6 +54,7 @@ type cliDeps struct {
 	findKeygenBin     func() (string, error)
 	findOPSSHSign     func() (string, error)
 	findOPSSHSignWSL  func() (string, error)
+	dialDesktopAgent  func(ctx context.Context) (net.Conn, error)
 	runWslPath        func(ctx context.Context, posixPath string) (string, error)
 	readSecret        func(stdin io.Reader, stderr io.Writer, prompt string) ([]byte, error)
 	lookPath          func(file string) (string, error)
@@ -130,6 +131,8 @@ func runWithDeps(args []string, stdin io.Reader, stdout, stderr io.Writer, deps 
 			return runSFTP(pm.rest, pm.explicitPolicy, pm.workspaceDir, stdin, stdout, stderr, deps)
 		case "ssh-run":
 			return runSSHRun(pm.rest, pm.explicitPolicy, pm.workspaceDir, pm.hostOverride, stdin, stdout, stderr, deps)
+		case "ssh-agent-stdio":
+			return runSSHAgentStdio(pm.explicitPolicy, pm.workspaceDir, pm.hostOverride, stdin, stdout, stderr, deps)
 		case "ssh-sign", "-Y":
 			return runSSHSign(pm.rest, pm.explicitPolicy, pm.workspaceDir, stdin, stdout, stderr, deps)
 		}
@@ -1168,7 +1171,7 @@ Commands:
   hook                        Run Antigravity PreToolUse guardrail (reads stdin JSON, writes stdout JSON)
   auth <subcommand> [args]    Manage OS-keyring-encrypted 1Password Service Account token & auth status
   policy <subcommand> [args]  Inspect or update local default-deny policy.json
-  ssh <subcommand> [args]     SSH commands: exec, run, sign, list, refresh (also agy-1pass -Y ...)
+  ssh <subcommand> [args]     SSH commands: exec, run, agent-stdio, sign, list, refresh (also agy-1pass -Y ...)
   scp <scp-args...>           Run OpenSSH scp using agy-1pass ephemeral SSH agent or Desktop auth
   sftp <sftp-args...>         Run OpenSSH sftp using agy-1pass ephemeral SSH agent or Desktop auth
   doctor                      Read-only environment, IPC library, and policy health check

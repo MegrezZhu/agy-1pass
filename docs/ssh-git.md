@@ -109,12 +109,27 @@ agy-1pass ssh run --host prod.example.com -- ansible-playbook site.yml
 
 ## Using from WSL (Windows Subsystem for Linux)
 
-On Windows + WSL, **reusing the Windows `agy-1pass.exe` binary directly from WSL** is recommended over installing a separate Linux binary inside WSL:
+On Windows + WSL, **reusing the Windows `agy-1pass.exe` binary directly from WSL** is recommended over installing a separate Linux binary inside WSL: it shares your single Windows Credential Manager keyring (`service-account.enc`), single `policy.json`, single `ssh-pubkey-cache.json`, and seamless `desktop` mode fallback.
 
-- **Single shared state**: Reuses your existing Windows Credential Manager keyring (`service-account.enc`), single `policy.json`, single `ssh-pubkey-cache.json`, and seamless `desktop` mode fallback (preferring `op-ssh-sign-wsl.exe` automatically when WSL POSIX paths are detected).
-- **Automatic POSIX path translation**: When WSL Git invokes `/mnt/c/.../agy-1pass.exe -Y ...`, `agy-1pass.exe` detects POSIX paths (`/tmp/...`, `/home/...`, `/mnt/<drive>/...`) on `-f`, `-s`, and payload arguments, translates them cleanly for Windows `ssh-keygen.exe`, and ensures the generated `.sig` signature is readable back in WSL.
+### Universal WSL `SSH_AUTH_SOCK` Bridge (`agy-1pass ssh agent-stdio` + `scripts/agy-1pass-wsl`)
 
-Configure Git inside WSL:
+`agy-1pass.exe ssh agent-stdio [--policy <path>] [--workspace <dir>] [--host <host>]` speaks the binary OpenSSH agent protocol directly over `stdin`/`stdout` (serving the lazy `service-account` agent with optional `--host` `sshHostKeys` scoping, or proxying Windows `\\.\pipe\openssh-ssh-agent` in `desktop` mode).
+
+`scripts/agy-1pass-wsl` is a tiny, zero-dependency Python 3 stdlib wrapper that exposes `agy-1pass.exe ssh agent-stdio` as an ephemeral `0700`/`0600` Linux `AF_UNIX` `SSH_AUTH_SOCK` for the lifetime of a single command — so **any** unmodified Linux SSH client (`ssh`, `scp`, `sftp`, `rsync`, `ansible-playbook`, `sshfs`, `terraform`, `docker -H ssh://`, `git`) works natively inside WSL, including native Linux `ControlMaster` multiplexing, with zero `socat`, zero `npiperelay.exe`, and zero persistent daemon:
+
+```bash
+# Place scripts/agy-1pass-wsl on your WSL PATH (chmod +x) or invoke via python3:
+agy-1pass-wsl -- ansible-playbook site.yml
+agy-1pass-wsl --host github.com -- ssh -o BatchMode=yes -T git@github.com
+agy-1pass-wsl -- ssh-add -L
+agy-1pass-wsl -- rsync -avz ./dist/ ubuntu:/srv/app/
+```
+
+`scripts/agy-1pass-wsl` strips `OP_SERVICE_ACCOUNT_TOKEN`, `OP_CONNECT_*`, and `OP_SESSION_*` from child environments, executes `<command> [args...]` directly without a shell wrapper, and removes the temporary socket directory on exit.
+
+### Direct WSL Git Config (`core.sshCommand` + `gpg.ssh.program`)
+
+When WSL Git invokes `/mnt/c/.../agy-1pass.exe -Y ...`, `agy-1pass.exe` automatically detects POSIX paths (`/tmp/...`, `/home/...`, `/mnt/<drive>/...`) on `-f`, `-s`, and payload arguments, translates them cleanly for Windows `ssh-keygen.exe` (preferring `op-ssh-sign-wsl.exe` in `desktop` mode), and ensures the generated `.sig` signature is readable back in WSL:
 
 ```bash
 git config core.sshCommand "/mnt/c/Users/<you>/go/bin/agy-1pass.exe ssh exec"

@@ -33,6 +33,7 @@ type RunRequest struct {
 	Command        []string
 	Dir            string
 	Env            map[string]string
+	ExtraEnv       map[string]string
 	TimeoutSeconds int
 }
 
@@ -232,7 +233,11 @@ func Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	if err := validateEnvKeys(req.Env); err != nil {
 		return nil, err
 	}
+	if err := ValidateExtraEnv(req.ExtraEnv); err != nil {
+		return nil, err
+	}
 
+	// Scrub ONLY secret values from req.Env so non-secret ExtraEnv values are never mangled.
 	scrubber := scrub.New(secretValuesFrom(req.Env))
 
 	if ctx == nil {
@@ -254,7 +259,7 @@ func Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	if req.Dir != "" {
 		cmd.Dir = req.Dir
 	}
-	cmd.Env = mergeEnv(os.Environ(), req.Env, runtime.GOOS == "windows")
+	cmd.Env = buildRunEnv(os.Environ(), req.ExtraEnv, req.Env, req.Command[0], runtime.GOOS)
 
 	stdoutBuf := &limitedBuffer{limit: MaxOutputBytes}
 	stderrBuf := &limitedBuffer{limit: MaxOutputBytes}
@@ -308,6 +313,109 @@ func validateEnvKeys(env map[string]string) error {
 		}
 	}
 	return nil
+}
+
+// ValidateExtraEnv validates non-secret environment variables passed via RunRequest.ExtraEnv,
+// rejecting empty/malformed names and blocking sensitive 1Password broker auth/unmasking keys.
+func ValidateExtraEnv(env map[string]string) error {
+	if err := validateEnvKeys(env); err != nil {
+		return err
+	}
+	for k := range env {
+		if isStrippedParentEnvKey(k) {
+			return fmt.Errorf("environment variable %q is blocked in env: 1Password authentication/unmasking variables are not permitted", k)
+		}
+	}
+	return nil
+}
+
+func buildRunEnv(base []string, extraEnv, secretEnv map[string]string, command0, goos string) []string {
+	caseInsensitive := goos == "windows"
+	// Apply non-secret ExtraEnv first, then secret Env on top so secrets ALWAYS win on collision.
+	env := mergeEnv(base, extraEnv, caseInsensitive)
+	env = mergeEnv(env, secretEnv, caseInsensitive)
+
+	if goos == "windows" && normalizeExecutable(command0) == "wsl" {
+		keys := make([]string, 0, len(extraEnv)+len(secretEnv))
+		for k := range extraEnv {
+			keys = append(keys, k)
+		}
+		for k := range secretEnv {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		env = appendWSLENV(env, keys)
+	}
+	return env
+}
+
+// appendWSLENV merges `<KEY>/u` entries into WSLENV for every key in keys (excluding
+// WSLENV itself), preserving existing WSLENV entries and flags while deduplicating
+// case-insensitively by variable name.
+func appendWSLENV(baseEnv []string, keys []string) []string {
+	if len(keys) == 0 {
+		return baseEnv
+	}
+
+	result := append([]string(nil), baseEnv...)
+	wslIdx := -1
+	var existingVal string
+	for i, entry := range result {
+		k, v, ok := strings.Cut(entry, "=")
+		if ok && strings.EqualFold(k, "WSLENV") {
+			wslIdx = i
+			existingVal = v
+		}
+	}
+
+	seen := make(map[string]bool)
+	tokens := make([]string, 0, len(keys)+4)
+	if existingVal != "" {
+		for _, tok := range strings.Split(existingVal, ":") {
+			tok = strings.TrimSpace(tok)
+			if tok == "" {
+				continue
+			}
+			varName, _, _ := strings.Cut(tok, "/")
+			varName = strings.TrimSpace(varName)
+			if varName == "" {
+				continue
+			}
+			upper := strings.ToUpper(varName)
+			if seen[upper] {
+				continue
+			}
+			seen[upper] = true
+			tokens = append(tokens, tok)
+		}
+	}
+
+	added := 0
+	for _, k := range keys {
+		k = strings.TrimSpace(k)
+		if k == "" || strings.EqualFold(k, "WSLENV") {
+			continue
+		}
+		upper := strings.ToUpper(k)
+		if seen[upper] {
+			continue
+		}
+		seen[upper] = true
+		tokens = append(tokens, k+"/u")
+		added++
+	}
+
+	if added == 0 {
+		return result
+	}
+
+	entry := "WSLENV=" + strings.Join(tokens, ":")
+	if wslIdx >= 0 {
+		result[wslIdx] = entry
+	} else {
+		result = append(result, entry)
+	}
+	return result
 }
 
 func secretValuesFrom(env map[string]string) []string {

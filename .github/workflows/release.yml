@@ -104,7 +104,8 @@ jobs:
           fi
 
           STAGE_DIR="dist/stage"
-          mkdir -p "${STAGE_DIR}/plugin/assets" \
+          mkdir -p "${STAGE_DIR}/scripts" \
+                   "${STAGE_DIR}/plugin/assets" \
                    "${STAGE_DIR}/plugin/rules" \
                    "${STAGE_DIR}/plugin/skills/1password-environments" \
                    "${STAGE_DIR}/plugin/skills/1password-secrets" \
@@ -117,6 +118,9 @@ jobs:
           if [ -z "${BIN_EXT}" ]; then
             chmod 0755 "${STAGE_DIR}/agy-1pass"
           fi
+
+          cp scripts/agy-1pass-wsl "${STAGE_DIR}/scripts/agy-1pass-wsl"
+          chmod 0755 "${STAGE_DIR}/scripts/agy-1pass-wsl"
 
           cp plugin.json mcp_config.json hooks.json README.md "${STAGE_DIR}/plugin/"
           cp assets/logo.svg "${STAGE_DIR}/plugin/assets/"
@@ -137,7 +141,7 @@ jobs:
           set -euo pipefail
           mkdir -p dist/artifacts
           ARCHIVE="agy-1pass_${RELEASE_TAG}_${TARGET_OS}_${TARGET_ARCH}.tar.gz"
-          tar -C dist/stage -czf "dist/artifacts/${ARCHIVE}" agy-1pass plugin
+          tar -C dist/stage -czf "dist/artifacts/${ARCHIVE}" agy-1pass plugin scripts
 
       - name: Package Windows zip archive
         if: matrix.archive == 'zip'
@@ -150,7 +154,7 @@ jobs:
           $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Force -Path "dist/artifacts" | Out-Null
           $archive = "agy-1pass_$($env:RELEASE_TAG)_$($env:TARGET_OS)_$($env:TARGET_ARCH).zip"
-          Compress-Archive -Path "dist/stage/agy-1pass.exe", "dist/stage/plugin" -DestinationPath "dist/artifacts/$archive" -Force
+          Compress-Archive -Path "dist/stage/agy-1pass.exe", "dist/stage/plugin", "dist/stage/scripts" -DestinationPath "dist/artifacts/$archive" -Force
 
       - name: Upload release archive
         uses: actions/upload-artifact@v4

@@ -590,7 +590,11 @@ func (b *Broker) handleSearchSecrets(ctx context.Context, req *mcp.CallToolReque
 		}
 	}
 
-	return nil, SearchSecretsOutput{Items: results}, nil
+	out := SearchSecretsOutput{Items: results}
+	if len(results) == 0 && len(pol.AllowedEnvironments) > 0 {
+		out.Message = "No matching Vault items found. Note: search_secrets only searches Vaults; you also have allowlisted 1Password Environment(s) — call list_environments and list_environment_secrets to inspect Environment variable names."
+	}
+	return nil, out, nil
 }
 
 // --- Tool 4: find_login_hint ---
@@ -945,12 +949,13 @@ func (b *Broker) handleAuthenticatedHTTP(ctx context.Context, req *mcp.CallToolR
 // --- Tool 7: run_with_secrets ---
 
 type RunWithSecretsInput struct {
-	Command        []string `json:"command" jsonschema:"Argv command array executed directly without a shell wrapper (e.g. [\"go\", \"test\", \"./...\"])"`
-	Dir            string   `json:"dir,omitempty" jsonschema:"Optional working directory for the command"`
-	Secrets        []string `json:"secrets,omitempty" jsonschema:"Optional list of secret aliases (from agy-1pass.json), NAME=ALIAS, NAME=op://..., or op://... references to inject into child process environment"`
-	Environment    string   `json:"environment,omitempty" jsonschema:"Optional allowlisted 1Password Environment ID or name to inject into child process environment"`
-	ProjectDir     string   `json:"project_dir,omitempty" jsonschema:"Optional project directory containing agy-1pass.json (defaults to dir or working directory)"`
-	TimeoutSeconds int      `json:"timeout_seconds,omitempty" jsonschema:"Optional timeout in seconds (default 60, max 300)"`
+	Command        []string          `json:"command" jsonschema:"Argv command array executed directly without a shell wrapper (e.g. [\"go\", \"test\", \"./...\"])"`
+	Dir            string            `json:"dir,omitempty" jsonschema:"Optional working directory for the command"`
+	Secrets        []string          `json:"secrets,omitempty" jsonschema:"Optional list of secret aliases (from agy-1pass.json), NAME=ALIAS, NAME=op://..., or op://... references to inject into child process environment"`
+	Environment    string            `json:"environment,omitempty" jsonschema:"Optional allowlisted 1Password Environment ID or name to inject into child process environment"`
+	Env            map[string]string `json:"env,omitempty" jsonschema:"Optional non-secret environment variables to pass to the child process (1Password auth vars are blocked; secrets override on key collision; auto-forwarded via WSLENV when running wsl on Windows)"`
+	ProjectDir     string            `json:"project_dir,omitempty" jsonschema:"Optional project directory containing agy-1pass.json (defaults to dir or working directory)"`
+	TimeoutSeconds int               `json:"timeout_seconds,omitempty" jsonschema:"Optional timeout in seconds (default 60, max 300)"`
 }
 
 type RunWithSecretsOutput struct {
@@ -975,8 +980,11 @@ func (b *Broker) handleRunWithSecrets(ctx context.Context, req *mcp.CallToolRequ
 		return nil, RunWithSecretsOutput{}, errors.New("run_with_secrets requires at least one secret or environment; use run_command for normal commands")
 	}
 
-	// Validate command BEFORE touching policy or 1Password SDK.
+	// Validate command and extra env BEFORE touching policy or 1Password SDK.
 	if err := runner.ValidateCommand(input.Command); err != nil {
+		return nil, RunWithSecretsOutput{}, err
+	}
+	if err := runner.ValidateExtraEnv(input.Env); err != nil {
 		return nil, RunWithSecretsOutput{}, err
 	}
 
@@ -1044,6 +1052,7 @@ func (b *Broker) handleRunWithSecrets(ctx context.Context, req *mcp.CallToolRequ
 		Command:        input.Command,
 		Dir:            input.Dir,
 		Env:            envMap,
+		ExtraEnv:       input.Env,
 		TimeoutSeconds: input.TimeoutSeconds,
 	})
 	allSecrets := append([]string{}, secretValues...)
