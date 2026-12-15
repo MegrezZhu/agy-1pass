@@ -115,15 +115,25 @@ On Windows + WSL, **reusing the Windows `agy-1pass.exe` binary directly from WSL
 
 `agy-1pass.exe ssh agent-stdio [--policy <path>] [--workspace <dir>] [--host <host>]` speaks the binary OpenSSH agent protocol directly over `stdin`/`stdout` (serving the lazy `service-account` agent with optional `--host` `sshHostKeys` scoping, or proxying Windows `\\.\pipe\openssh-ssh-agent` in `desktop` mode).
 
-`scripts/agy-1pass-wsl` is a tiny, zero-dependency Python 3 stdlib wrapper that exposes `agy-1pass.exe ssh agent-stdio` as an ephemeral `0700`/`0600` Linux `AF_UNIX` `SSH_AUTH_SOCK` for the lifetime of a single command — so **any** unmodified Linux SSH client (`ssh`, `scp`, `sftp`, `rsync`, `ansible-playbook`, `sshfs`, `terraform`, `docker -H ssh://`, `git`) works natively inside WSL, including native Linux `ControlMaster` multiplexing, with zero `socat`, zero `npiperelay.exe`, and zero persistent daemon:
+`scripts/agy-1pass-wsl` is a tiny, zero-dependency Python 3 stdlib wrapper that exposes `agy-1pass.exe ssh agent-stdio` as an ephemeral `0700`/`0600` Linux `AF_UNIX` `SSH_AUTH_SOCK` for the lifetime of a single command — so **any** unmodified Linux SSH client (`ssh`, `scp`, `sftp`, `rsync`, `ansible-playbook`, `sshfs`, `terraform`, `docker -H ssh://`, `git`) works natively inside WSL, including native Linux `ControlMaster` multiplexing, with zero `socat`, zero `npiperelay.exe`, and zero persistent daemon.
+
+Install it once inside WSL as an executable (no `python3` prefix needed):
 
 ```bash
-# Place scripts/agy-1pass-wsl on your WSL PATH (chmod +x) or invoke via python3:
+# From a local checkout (or from scripts/agy-1pass-wsl inside a GitHub Release archive):
+install -Dm755 /mnt/e/dev/agy-1pass/scripts/agy-1pass-wsl ~/.local/bin/agy-1pass-wsl
+```
+
+Then run bare `agy-1pass-wsl -- <cmd>` for any Linux SSH tool:
+
+```bash
 agy-1pass-wsl -- ansible-playbook site.yml
 agy-1pass-wsl --host github.com -- ssh -o BatchMode=yes -T git@github.com
 agy-1pass-wsl -- ssh-add -L
 agy-1pass-wsl -- rsync -avz ./dist/ ubuntu:/srv/app/
 ```
+
+*(When invoking from Windows via non-interactive `wsl.exe` — for example inside `run_with_secrets` — `~/.profile` is not sourced automatically, so use `wsl.exe -e bash -lc "agy-1pass-wsl -- ..."` or invoke `/home/<user>/.local/bin/agy-1pass-wsl` directly.)*
 
 `scripts/agy-1pass-wsl` strips `OP_SERVICE_ACCOUNT_TOKEN`, `OP_CONNECT_*`, and `OP_SESSION_*` from child environments, executes `<command> [args...]` directly without a shell wrapper, and removes the temporary socket directory on exit.
 

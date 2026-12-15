@@ -91,6 +91,7 @@ Once the user confirms they finished `agy-1pass init`:
    - Use allowlisted `search_secrets` and/or `list_environments` (passing `project_dir`) + `ask_question` to pick the exact items/aliases and expected API hosts.
    - Write a clean `agy-1pass.json` referencing only `op://<vault_id>/<item_id>/<field>` paths and informational `allowedHosts`.
 3. **Hand off to specialized skills as needed:**
-   - If the user selected Git SSH push / commit signing, switch to the **`1password-ssh-git`** skill.
+   - If the user uses **WSL** workflows, check `wsl.exe -e bash -lc "command -v agy-1pass-wsl"` and, if not installed yet, guide them to install `scripts/agy-1pass-wsl` once as an executable (`install -Dm755 <path-to-scripts>/agy-1pass-wsl ~/.local/bin/agy-1pass-wsl`) so bare `agy-1pass-wsl -- <cmd>` works natively in WSL.
+   - If the user selected Git SSH push / commit signing or remote SSH servers, switch to the **`1password-ssh-git`** skill.
    - If the user selected 1Password Environments management, switch to the **`1password-environments`** skill.
    - For day-to-day secretless API calls and local runs, use **`1password-secrets`**.

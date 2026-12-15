@@ -4,11 +4,12 @@ description: >-
   Use 1Password SSH keys via agy-1pass for ANY SSH task: connecting to remote
   servers (ubuntu, nas, mac, etc.) with agy-1pass ssh exec, copying files with
   agy-1pass scp or agy-1pass sftp, running rsync/ansible/custom SSH tools via
-  agy-1pass ssh run, rotating authorized_keys, per-host key pinning
-  (set-ssh-host), WSL SSH/signing, and Git SSH push & commit signing (agy-1pass
-  ssh exec and agy-1pass -Y / ssh sign). Use whenever the user asks to SSH into
-  a server, run scp/sftp/rsync over SSH, configure or troubleshoot 1Password SSH
-  keys, or set up Git SSH push and commit signing.
+  agy-1pass ssh run or agy-1pass-wsl (ssh agent-stdio), rotating
+  authorized_keys, per-host key pinning (set-ssh-host), WSL SSH/signing, and
+  Git SSH push & commit signing (agy-1pass ssh exec and agy-1pass -Y / ssh
+  sign). Use whenever the user asks to SSH into a server, run scp/sftp/rsync/
+  ansible over SSH, configure or troubleshoot 1Password SSH keys, or set up Git
+  SSH push and commit signing.
 ---
 
 # 1Password SSH, SCP, SFTP & Git Signing (`agy-1pass`)
@@ -108,19 +109,27 @@ git config commit.gpgsign true
 
 On Windows + WSL, **reusing the Windows `agy-1pass.exe` binary from WSL** is strongly recommended over installing a separate Linux binary: it shares your single Windows Credential Manager keyring, single `policy.json`, single `ssh-pubkey-cache.json`, and seamless `desktop` mode fallback.
 
-#### Universal WSL `SSH_AUTH_SOCK` Bridge (`agy-1pass ssh agent-stdio` + `scripts/agy-1pass-wsl`)
+#### Universal WSL `SSH_AUTH_SOCK` Bridge (`agy-1pass-wsl` + `agy-1pass ssh agent-stdio`)
 
-For **any** unmodified Linux SSH tool inside WSL (`ssh`, `scp`, `sftp`, `rsync`, `ansible-playbook`, `sshfs`, `terraform`, `docker -H ssh://`, `git`) — including native Linux `ControlMaster` multiplexing — use `scripts/agy-1pass-wsl` (a zero-dependency Python 3 stdlib wrapper backed by `agy-1pass.exe ssh agent-stdio`):
+Default to bare **`agy-1pass-wsl -- <cmd>`** for **any** unmodified Linux SSH tool inside WSL (`ssh`, `scp`, `sftp`, `rsync`, `ansible-playbook`, `sshfs`, `terraform`, `docker -H ssh://`, `git`) — including native Linux `ControlMaster` multiplexing — over Windows `ssh.exe` workarounds:
 
-- `agy-1pass.exe ssh agent-stdio [--host <host>]` speaks the binary SSH-agent protocol over `stdin`/`stdout` (serving the lazy `service-account` agent or proxying Windows `\\.\pipe\openssh-ssh-agent` in `desktop` mode).
-- `scripts/agy-1pass-wsl` creates an ephemeral `0700` temp directory + `0600` Linux `AF_UNIX` `SSH_AUTH_SOCK`, strips `OP_SERVICE_ACCOUNT_TOKEN` / `OP_CONNECT_*` / `OP_SESSION_*`, runs `<command> [args...]` directly (no shell wrapper, no `socat`/`npiperelay.exe`, no persistent daemon), and cleans up on exit:
-
-```bash
-# Run any Linux SSH tool natively inside WSL with ephemeral SSH_AUTH_SOCK
-agy-1pass-wsl -- ansible-playbook site.yml
-agy-1pass-wsl --host github.com -- ssh -o BatchMode=yes -T git@github.com
-agy-1pass-wsl -- rsync -avz ./dist/ ubuntu:/srv/app/
-```
+1. **Check whether `agy-1pass-wsl` is already installed on WSL `PATH`:**
+   ```bash
+   command -v agy-1pass-wsl
+   ```
+2. **If missing, install it once as executable `+x` at `~/.local/bin/agy-1pass-wsl`** (no `python3` prefix needed once installed):
+   ```bash
+   # From a local checkout (or use scripts/agy-1pass-wsl from a GitHub Release archive):
+   install -Dm755 /mnt/e/dev/agy-1pass/scripts/agy-1pass-wsl ~/.local/bin/agy-1pass-wsl
+   ```
+3. **Run any Linux SSH tool natively with an ephemeral `0700`/`0600` Linux `AF_UNIX` `SSH_AUTH_SOCK`:**
+   - `agy-1pass-wsl` spawns `agy-1pass.exe ssh agent-stdio [--host <host>]` per connection (serving the lazy `service-account` agent or proxying Windows `\\.\pipe\openssh-ssh-agent` in `desktop` mode), strips `OP_SERVICE_ACCOUNT_TOKEN` / `OP_CONNECT_*` / `OP_SESSION_*`, executes `<cmd> [args...]` directly (no shell wrapper, no `socat`/`npiperelay.exe`, no persistent daemon), and cleans up on exit:
+   ```bash
+   agy-1pass-wsl -- ansible-playbook site.yml
+   agy-1pass-wsl --host github.com -- ssh -o BatchMode=yes -T git@github.com
+   agy-1pass-wsl -- rsync -avz ./dist/ ubuntu:/srv/app/
+   ```
+   - **Invoking from Windows via non-interactive `wsl.exe`** (e.g., inside `run_with_secrets`): non-interactive `wsl.exe` does not source `~/.profile`, so `~/.local/bin` may not be on its default `PATH`. Use `wsl.exe -e bash -lc "agy-1pass-wsl -- ..."` or call `/home/<user>/.local/bin/agy-1pass-wsl` directly.
 
 #### Direct WSL Git Config (`core.sshCommand` + `gpg.ssh.program`)
 
